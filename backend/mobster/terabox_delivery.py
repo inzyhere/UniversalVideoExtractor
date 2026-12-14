@@ -1,4 +1,4 @@
-"""Short-lived Mobster playback grants with per-range catalogue checks."""
+"""Revocable public media references and scoped social playback grants."""
 import base64
 import hashlib
 import re
@@ -12,8 +12,8 @@ PREFIX = "/media/terabox/"
 CONTEXT = "mobster:terabox:playback:v1"
 
 
-PUBLIC_SESSION_SECONDS = 2 * 60 * 60
 GRANT_SECONDS = 300
+PUBLIC_REFERENCE = "public-catalogue-reference-v2"
 
 
 def _url(cloud, claims):
@@ -21,31 +21,37 @@ def _url(cloud, claims):
     return cloud.origin + "/v1" + PREFIX + base64.urlsafe_b64encode(sealed).decode()
 
 
+def _public(asset, item):
+    return item["sourceType"] == "catalogue_asset" and item["contentId"] == asset
+
+
 def grant(cloud, asset, viewer, feed_item, target, ttl):
     require(type(ttl) is int and ttl > 0)
     item = {key: feed_item[key] for key in ("contentId", "sourceType", "mediaType")}
-    now = int(time.time())
-    expiry = now + min(ttl, GRANT_SECONDS)
-    claims = [asset, viewer, item, target.upload_id, expiry]
-    # Only standalone public catalogue assets receive a bounded renewable
-    # session. Social/follower grants retain their original strict expiry.
-    if item["sourceType"] == "catalogue_asset" and item["contentId"] == asset:
-        claims.append(now + PUBLIC_SESSION_SECONDS)
-    return _url(cloud, claims)
+    # A public catalogue locator is not an account session or a provider grant.
+    # Every request resolves the exact currently eligible public publication.
+    if _public(asset, item):
+        return _url(cloud, [asset, viewer, item, target.upload_id, None, PUBLIC_REFERENCE])
+    expiry = int(time.time()) + min(ttl, GRANT_SECONDS)
+    return _url(cloud, [asset, viewer, item, target.upload_id, expiry])
 
 
 def _claims(cloud, sealed, now):
     claims = cloud.vault.open(sealed, context=CONTEXT)
     require(isinstance(claims, list) and len(claims) in (5, 6))
     asset, viewer, item, upload, expiry = claims[:5]
-    require(type(expiry) is int)
-    deadline = expiry
-    if len(claims) == 6:
-        deadline = claims[5]
-        require(type(deadline) is int and expiry <= deadline and
-                item["sourceType"] == "catalogue_asset" and item["contentId"] == asset)
-    require(now < deadline)
-    return asset, viewer, item, upload, expiry, deadline
+    if len(claims) == 6 and claims[5] == PUBLIC_REFERENCE:
+        require(expiry is None and _public(asset, item))
+    else:
+        require(type(expiry) is int)
+        if len(claims) == 6:
+            # Compatibility with previously issued bounded public grants.
+            # Upgrade only while their original hard deadline remains valid.
+            require(type(claims[5]) is int and expiry <= claims[5] and
+                    now < claims[5] and _public(asset, item))
+        else:
+            require(now < expiry)
+    return asset, viewer, item, upload, expiry
 
 
 def byte_range(header, size):
@@ -107,7 +113,7 @@ def serve(api, environ, start_response):
         require(len(raw) <= 2048 and not environ.get("QUERY_STRING"))
         sealed = base64.b64decode(raw, altchars=b"-_", validate=True)
         now = int(time.time())
-        asset, viewer, item, upload, expiry, deadline = _claims(api.terabox, sealed, now)
+        asset, viewer, item, upload, expiry = _claims(api.terabox, sealed, now)
         with api.connection_factory() as db:
             target, subject, namespace, version, mime = api.media_delivery.resolve_published_asset(
                 db, asset, purpose="media", expires_in_seconds=1, feed_item=item,
@@ -120,12 +126,10 @@ def serve(api, environ, start_response):
         first, last = byte_range(header, size)
     except ValueError:
         return error("416 Range Not Satisfiable", [("Content-Range", f"bytes */{size}")])
-    if expiry <= now:
-        # Revalidation above covers withdrawal, moderation, connection state
-        # and viewer blocks. Preserve the original hard deadline and request
-        # method/range; never redirect to a provider or mint a new session.
-        location = _url(api.terabox, [asset, viewer, item, upload,
-                        min(now + GRANT_SECONDS, deadline), deadline])
+    if expiry is not None and expiry <= now:
+        # Only an eligible legacy public grant can reach this branch.
+        # Upgrade it to the stable public locator without changing the range.
+        location = _url(api.terabox, [asset, viewer, item, upload, None, PUBLIC_REFERENCE])
         return error("307 Temporary Redirect", [("Location", location)])
     headers = [("Content-Type", mime), ("Content-Length", str(last-first+1)),
                ("Accept-Ranges", "bytes"), ("Cache-Control", "private, no-store"),
