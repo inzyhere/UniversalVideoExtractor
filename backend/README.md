@@ -217,3 +217,25 @@ Read-only rehearsal inspection confirmed schema 089 and one current client
 connection at the time of the probe (server max_connections 901, not an
 application capacity or performance benchmark). No production configuration
 or database mutation, deployment, APK build or CI dispatch was performed.
+
+## Optional external video maintenance scheduler
+
+The existing search maintenance worker remains responsible for autonomous
+discovery, durable watch jobs and refreshes. A host with only cron capability
+can request a bounded wake after the release has passed its gates. The
+optional internal route is `POST /internal/video-maintenance`. It is
+disabled unless the existing search gateway is enabled and a separate
+`MOBSTER_VIDEO_MAINTENANCE_TOKEN_HEX` (64 lowercase random hexadecimal
+characters) is provisioned securely on the backend. Never reuse the cursor
+secret or account credentials. Send this value as an Authorization Bearer
+header over HTTPS, with no query string and no request body. Keep the
+scheduler credential in an access-restricted configuration outside all
+website document roots, not in a URL, repository, shell command or cron
+job listing. Configure one wake every two hours initially once the backend
+and least-privilege deployment are verified. A global database reservation
+permits at most one accepted scheduled wake per hour. 202 means scheduled,
+not completed; 429 means cooldown, 503 means unavailable. Do not use
+health requests to keep a sleeping free hosting service awake, or treat
+this trigger as a persistent Rust hosting solution. Monitor the worker's
+actual durable queue progress and search results. No new search engine,
+duplicate index, or manual indexing is required.

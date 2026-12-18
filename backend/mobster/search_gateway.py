@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 import uuid
 from threading import BoundedSemaphore
+from concurrent.futures import TimeoutError as FutureTimeout
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
@@ -97,7 +99,7 @@ def validate_response(raw, params):
 
 
 class SearchGateway:
-    def __init__(self, application, *, enabled=False, index_connection_factory=None, rust_enabled=True, cursor_secret=None, authenticate_bearer=None, profile_loader=None, vector_enabled=False, semantic=None, safe_only=False, discovery=None):
+    def __init__(self, application, *, enabled=False, index_connection_factory=None, rust_enabled=True, cursor_secret=None, authenticate_bearer=None, profile_loader=None, vector_enabled=False, semantic=None, safe_only=False, discovery=None, live_wait=False, public_index=False):
         self.application = application
         self.authenticate_bearer = authenticate_bearer
         self.profile_loader = profile_loader
@@ -105,11 +107,13 @@ class SearchGateway:
         self.semantic = semantic
         self.enabled = enabled
         self.index_connection_factory = index_connection_factory
-        self.safe_only = safe_only
-        self.discovery = discovery if safe_only else None
+        self.safe_only = safe_only or public_index
+        self.index_policy = {'public_index': True} if public_index else ({'safe_only': True} if safe_only else {})
+        self.discovery = discovery if self.safe_only else None
+        self.live_wait = live_wait
         # The legacy Rust lane has no persisted review metadata. It must not
         # bypass the general-audience policy, including suggestions.
-        self.rust_enabled = rust_enabled and not safe_only
+        self.rust_enabled = rust_enabled and not self.safe_only
         self.cursor_codec=VideoSearchCursor(cursor_secret) if cursor_secret is not None else None
         self.slots = BoundedSemaphore(4)
         # No environment proxies, redirects, credentials or caller-selected host.
@@ -206,7 +210,7 @@ class SearchGateway:
                 with self.index_connection_factory() as db:
                     with db.cursor() as cur:
                         cur.execute("SET LOCAL statement_timeout='1500ms'")
-                    result=search_index(db,query,position,count,**({'safe_only':True} if self.safe_only else {}),
+                    result=search_index(db,query,position,count,**self.index_policy,
                                         **({'suggestions':True} if params.get('kind')=='suggest' else {}))
                     # Default coverage signal is a shared public topic count,
                     # never an account history event or arbitrary query text.
@@ -215,7 +219,8 @@ class SearchGateway:
                         try:
                             with db.transaction():
                                 discovery_state, ticket = self.discovery.consider(db, query, result[0])
-                        except Exception:
+                        except Exception as error:
+                            logging.warning('Video discovery coordination failed=%s', type(error).__name__)
                             discovery_state = "unavailable"
                             ticket = None
                     if (self.safe_only and page==0 and position==0 and count>=3
@@ -225,8 +230,34 @@ class SearchGateway:
                 if self.discovery and not page and not position and params.get("kind") != "suggest":
                     try:
                         self.discovery.start()
-                        self.discovery.dispatch(ticket)
-                    except Exception:
+                        future = self.discovery.dispatch(ticket)
+                        # Empty first-page requests can collect newly committed
+                        # verified hits within a bounded latency budget. Never
+                        # delay a cache hit, and never serve unverified hints.
+                        if self.live_wait and not result[0] and future is not None:
+                            try:
+                                outcome = future.result(timeout=3.0)
+                            except FutureTimeout:
+                                discovery_state = 'discovering'
+                            else:
+                                if outcome in ('complete','partial','limited','unavailable'):
+                                    discovery_state = outcome
+                            with self.index_connection_factory() as db:
+                                with db.cursor() as cur:
+                                    cur.execute("SET LOCAL statement_timeout='1000ms'")
+                                # The lookup may finish before its publisher
+                                # checks. The Android client polls only while
+                                # discovering. Read status before the index to
+                                # avoid missing a concurrent final commit.
+                                if ticket and discovery_state == 'partial':
+                                    try:
+                                        with db.transaction():
+                                            discovery_state = self.discovery.status(db,ticket[0])
+                                    except Exception as error:
+                                        logging.warning('Discovery progress unavailable=%s',type(error).__name__)
+                                result = search_index(db,query,position,count,**self.index_policy)
+                    except Exception as error:
+                        logging.warning('Video discovery dispatch failed=%s', type(error).__name__)
                         discovery_state = "unavailable"
                 return result
             index_lanes=[]
@@ -253,7 +284,7 @@ class SearchGateway:
                     with self.index_connection_factory() as db:
                         with db.cursor() as cur:
                             cur.execute("SET LOCAL statement_timeout='1500ms'")
-                        return recall(db,query,position,count,**({'safe_only':True} if self.safe_only else {}))
+                        return recall(db,query,position,count,**self.index_policy)
                 retrieval.append(("vector",vector))
             if self.semantic is not None and self.index_connection_factory is not None and not episode(query) and limit>=2:
                 def semantic(count,position):
@@ -262,7 +293,7 @@ class SearchGateway:
                     with self.index_connection_factory() as db:
                         with db.cursor() as cur:
                             cur.execute("SET LOCAL statement_timeout='1500ms'")
-                        return recall(db,encoder,threshold,query,position,count,**({'safe_only':True} if self.safe_only else {}))
+                        return recall(db,encoder,threshold,query,position,count,**self.index_policy)
                 retrieval.append(("semantic",semantic))
             if not retrieval:
                 return self.reply(start_response,"503 Service Unavailable",{"code":"index_unavailable"})
@@ -346,7 +377,7 @@ class SearchGateway:
                 "skipped_empty_windows":skipped_empty_windows,
                 "has_more":more,"next_cursor":next_cursor,
                 "discovery":discovery_state,
-                "results":ranked,"partial":partial or discovery_state in ("partial","unavailable")
+                "results":ranked,"partial":partial or discovery_state in ("discovering","partial","unavailable")
                     or any(v[1] for v in following.values()),
                 "source_label":"Mobster Video Search"})
         except InvalidVideoCursor:

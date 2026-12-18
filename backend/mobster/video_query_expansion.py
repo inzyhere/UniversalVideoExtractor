@@ -3,6 +3,8 @@
 Do not translate names, episode numbers, or arbitrary user text. Every
 alternative is explicit; exact query words always have higher priority.
 """
+import unicodedata
+
 # Only conservative, unambiguous topic aliases. No external translation API.
 _GROUPS = (
     ("music", "संगीत", "موسیقی"),
@@ -54,13 +56,99 @@ def variants(words):
     return output
 
 
+def concept_groups(words):
+    """One bounded synonym group per token, preserving names and numbers."""
+    if not words or len(words)>24:
+        return ()
+    return tuple(tuple(dict.fromkeys((word, *_ALIASES.get(word, ()))))
+                 for word in words)
+
+
 def expanded_match(words, title_words):
-    """Require every original concept via one complete alternative."""
+    """Require every original concept, independently of its language."""
+    groups = concept_groups(words)
     title = set(title_words)
-    return any(set(variant)<=title for variant in variants(words)[1:])
+    return bool(groups and any(len(group)>1 for group in groups)
+                and all(title.intersection(group) for group in groups))
 
 
 def topic_concept(word):
     """Canonical key for reviewed topic aliases only, not arbitrary names."""
     group=_ALIASES.get(word)
     return group[0] if group else None
+
+
+def hashtag_groups(words):
+    """Exact two-concept tags in submitted order, bounded for GIN retrieval.
+
+    Both halves must be full query concepts. Do not perform substring
+    matching, tokenize numbers or translate an unknown name.
+    """
+    if not 2 <= len(words) <= 6:
+        return ()
+    concepts=[topic_concept(w) or w for w in words]
+    if any(not c.isascii() or not c.isalpha() or not 3<=len(c)<=24 for c in concepts):
+        return ()
+    tags=[[] for _ in concepts]
+    for i,left in enumerate(concepts):
+        for j in range(i+1,len(concepts)):
+            right=concepts[j]
+            if left==right:
+                continue
+            for joiner in ('','in'):
+                compound=left+joiner+right
+                tags[i].append(compound)
+                tags[j].append(compound)
+    return tuple(tuple(g) for g in tags) if all(tags) else ()
+
+
+def spelling_groups(words):
+    """Bounded one-edit recall, not a rewrite of the submitted query.
+
+    Return (position, alternatives) for one possible typo at a time.
+    Only Latin ASCII words are edited; other scripts are retained literally.
+    Bound mixed-language phrases and total candidate expansion. Never
+    rewrite numeric intent or drop other words.
+    """
+    if not 1 <= len(words) <= 12 or any(
+            not word or len(word)>64 or not word[0].isalpha()
+            or any(unicodedata.category(ch)[0] not in ("L","M") for ch in word)
+            for word in words):
+        return ()
+    positions=[i for i,word in enumerate(words)
+               if word.isascii() and word.isalpha() and 5<=len(word)<=12]
+    if len(positions)>4:
+        return ()
+    alphabet = 'abcdefghijklmnopqrstuvwxyz'
+    result = []
+    for pos in positions:
+        word=words[pos]
+        edits = {word[:i]+word[i+1:] for i in range(len(word))}
+        edits.update(word[:i]+word[i+1]+word[i]+word[i+2:]
+                     for i in range(len(word)-1))
+        edits.update(word[:i]+letter+word[i+1:]
+                     for i in range(len(word)) for letter in alphabet)
+        edits.update(word[:i]+letter+word[i:]
+                     for i in range(len(word)+1) for letter in alphabet)
+        edits.discard(word)
+        result.append((pos, tuple(sorted(edits))))
+    return tuple(result)
+
+
+def spelling_match(words, title_words):
+    title = set(title_words)
+    missing = [i for i, word in enumerate(words) if word not in title]
+    if len(missing) != 1:
+        return False
+    return any(pos == missing[0] and title.intersection(edits)
+               for pos, edits in spelling_groups(words))
+
+
+def spelling_tsquery(words):
+    """Build a bound tsquery; keep non-Latin tokens quoted and unchanged."""
+    clauses = []
+    for pos, edits in spelling_groups(words):
+        fixed=[word if word.isascii() else "'"+word+"'" for word in words]
+        parts = fixed[:pos] + ['(' + ' | '.join(edits) + ')'] + fixed[pos+1:]
+        clauses.append('(' + ' & '.join(parts) + ')')
+    return ' | '.join(clauses)

@@ -9,12 +9,13 @@ import argparse
 import json
 from datetime import datetime,timezone
 import os
+import re
 import unicodedata
 from pathlib import Path
 import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit
-from .video_search import public_url,document_page,row,identity,episode,tokens,_EPISODE,watch_page,specific_video_metadata,cjk_query_parts,suggestion_terms
-from .video_query_expansion import variants
+from .video_search import public_url,document_page,row,identity,episode,tokens,_EPISODE,watch_page,specific_video_metadata,cjk_query_parts,suggestion_terms,season_intent,entity_terms,contextual_query,topic_query
+from .video_query_expansion import concept_groups, spelling_tsquery, hashtag_groups
 
 MAX_XML=10*1024*1024
 MAX_ROWS=5000
@@ -22,7 +23,7 @@ NS={"s":"http://www.sitemaps.org/schemas/sitemap/0.9",
     "v":"http://www.google.com/schemas/sitemap-video/1.1"}
 
 
-def parse_sitemap(raw,sitemap_url):
+def parse_sitemap(raw,sitemap_url,*,on_video_hint=None):
     sitemap=public_url(sitemap_url)
     if not sitemap or not isinstance(raw,bytes) or len(raw)>MAX_XML:
         raise ValueError("invalid publisher sitemap")
@@ -37,8 +38,12 @@ def parse_sitemap(raw,sitemap_url):
     host=urlsplit(sitemap).hostname
     documents={}
     for node in root.findall("s:url",NS):
-        watch=public_url(node.findtext("s:loc",default="",namespaces=NS))
-        if not watch_page(watch) or urlsplit(watch).hostname!=host:
+        raw_watch=node.findtext("s:loc",default="",namespaces=NS)
+        watch=public_url(raw_watch)
+        if not watch or urlsplit(watch).hostname!=host:
+            continue
+        conventional=watch_page(watch)
+        if not conventional and on_video_hint is None:
             continue
         videos=node.findall("v:video",NS)
         # Primary-purpose conservative admission: a single video per URL.
@@ -59,6 +64,12 @@ def parse_sitemap(raw,sitemap_url):
         candidate=row(field("title"),watch,thumbnail=thumb,duration=field("duration"),
             published=field("publication_date"),provider="Mobster Index")
         if not candidate: continue
+        if not conventional:
+            # A publisher can use any path for a video. A nonstandard URL
+            # must pass live validation before a document can be created.
+            if raw_watch==watch and specific_video_metadata(candidate["title"],watch,thumb):
+                on_video_hint(watch,candidate["title"])
+            continue
         date=None
         if candidate["published_at"]:
             try:
@@ -96,9 +107,16 @@ def parse_publisher_catalogue(raw):
         if not isinstance(record,dict) or set(record)!={"url","title","thumbnail","duration","publishedAt"}:
             raise ValueError("invalid reviewed video record")
         url=public_url(record["url"])
-        if not watch_page(url) or urlsplit(url).hostname!=host:
-            raise ValueError("record is not a same-publisher watch page")
         thumbnail=public_url(record["thumbnail"])
+        # Reviewed video catalogues may identify individual entries by a
+        # details path plus a video-specific preview. Never treat /details/
+        # as watch evidence on the open web or grant public admission here.
+        details = bool(url and thumbnail and url == record["url"]
+                       and not urlsplit(url).query
+                       and re.fullmatch(r"/details/[A-Za-z0-9_-]{1,180}",urlsplit(url).path)
+                       and urlsplit(thumbnail).path.startswith("/video/"))
+        if not url or urlsplit(url).hostname!=host or not (watch_page(url) or details):
+            raise ValueError("record is not a same-publisher watch page")
         candidate=row(record["title"],url,thumbnail=thumbnail,duration=record["duration"],
             published=record["publishedAt"],provider="Mobster Index")
         if not candidate or not thumbnail:
@@ -128,25 +146,38 @@ def import_documents(connection,documents):
               domain=excluded.domain,title=excluded.title,thumbnail_url=excluded.thumbnail_url,
               duration_seconds=excluded.duration_seconds,published_at=excluded.published_at,
               season_number=excluded.season_number,episode_number=excluded.episode_number,
-              observed_at=now()
+              observed_at=now(),video_description=NULL
             WHERE mobster_video_search_document.domain=excluded.domain
               AND mobster_video_search_document.admission_kind='legacy'""",documents)
     return len(documents)
 
 
-def search_index(connection,query,page,count,*,safe_only=False,suggestions=False):
+def retrieval_source(*,safe_only=False,public_index=False):
+    if public_index:
+        return "mobster_public_video_search_document"
+    return "mobster_general_video_search_document" if safe_only else "mobster_video_search_document"
+
+
+def search_index(connection,query,page,count,*,safe_only=False,public_index=False,suggestions=False):
     if type(page) is not int or not 0<=page<=100 or type(count) is not int or not 1<=count<=20:
         raise ValueError("invalid index page")
-    terms=tokens(_EPISODE.sub(" ",query)) or tokens(query)
+    requested_season=season_intent(query)
+    terms=entity_terms(query) if requested_season is not None else tokens(query if suggestions else topic_query(query))
     if not terms: return [],False
     term=" ".join(terms[:24])
     season,number=episode(query) or (None,None)
-    alternatives = [" ".join(v) for v in variants(terms[:24])[1:]] if season is None else []
+    groups = concept_groups(terms[:24]) if requested_season is None else ()
+    alternatives = any(len(group)>1 for group in groups)
     normalized=unicodedata.normalize("NFKC",query).casefold().strip()
-    cjk_parts,other_parts=cjk_query_parts(query) if season is None else ([],[])
+    cjk_parts,other_parts=cjk_query_parts(query) if requested_season is None else ([],[])
     cjk=bool(cjk_parts)
-    source="mobster_general_video_search_document" if safe_only else "mobster_video_search_document"
+    source=retrieval_source(safe_only=safe_only,public_index=public_index)
     prefix=suggestion_terms(query) if suggestions else None
+    spelling=spelling_tsquery(terms) if requested_season is None and not cjk and not suggestions else ''
+    # The stored vector uses PostgreSQL's parser on the original title.
+    # Python-split dates or HTML entities can create nonexistent lexemes.
+    # Preserve a bounded raw-parser alternative alongside normalized recall.
+    raw_query=query[:300]
     with connection.cursor() as cur:
         if prefix:
             # All tokens are restricted ASCII alphanumerics by suggestion_terms.
@@ -178,21 +209,86 @@ def search_index(connection,query,page,count,*,safe_only=False,suggestions=False
                 ORDER BY (normalize(title,NFKC)=%s) DESC,
                     published_at DESC NULLS LAST,canonical_key
                 LIMIT %s OFFSET %s""",(chars,*cjk_parts,*other_params,normalized,count+1,page*count))
-        elif alternatives:
-            # Construct only fixed SQL fragments, bind every text argument.
-            # Exact hits sort before expanded hits even on subsequent pages.
-            conditions = " OR ".join("title_tokens @@ plainto_tsquery('simple',%s)" for _ in alternatives)
+        elif requested_season is not None and season is None:
+            # Known episode rows carry a normalized season_number. Keep
+            # season-only titles with NULL metadata for the strict ranker.
             cur.execute(f"""SELECT title,watch_url,thumbnail_url,duration_seconds,published_at
                 FROM {source}
                 WHERE admission_kind='primary_watch'
                   AND observed_at >= now()-interval '30 days'
-                  AND (title_tokens @@ plainto_tsquery('simple',%s) OR """+conditions+""")
+                  AND title_tokens @@ plainto_tsquery('simple',%s)
+                  AND (season_number=%s OR season_number IS NULL)
+                ORDER BY (season_number=%s) DESC NULLS LAST,
+                    ts_rank_cd(title_tokens,plainto_tsquery('simple',%s)) DESC,
+                    published_at DESC NULLS LAST,canonical_key
+                LIMIT %s OFFSET %s""",(term,requested_season,requested_season,term,count+1,page*count))
+        elif public_index and not suggestions and contextual_query(query):
+            # One candidate set and one pagination contract: complete title
+            # matches and existing spelling/alias recall precede context-only
+            # matches. Context uses the bounded publisher description, not body.
+            conditions = " && ".join(
+                "(" + " || ".join("plainto_tsquery('simple',%s)" for _ in group) + ")"
+                for group in groups)
+            alias_params = tuple(word for group in groups for word in group)
+            fuzzy = " OR title_tokens @@ to_tsquery('simple',%s)" if spelling else ""
+            fuzzy_params = (spelling,) if spelling else ()
+            title_match = ("(title_tokens @@ ("+conditions+")"+fuzzy+
+                " OR title_tokens @@ plainto_tsquery('simple',%s))")
+            # The same indexed title vector can match exact joined hashtag
+            # lexemes. The ranker verifies the # boundary and all concepts.
+            tag_clause=''
+            tag_params=()
+            tags=hashtag_groups(terms)
+            if tags:
+                expr=" && ".join(
+                    "("+" || ".join("plainto_tsquery('simple',%s)" for _ in (*aliases,*joined))+")"
+                    for aliases,joined in zip(groups,tags))
+                tag_clause=f" OR (strpos(title,'#')>0 AND title_tokens @@ ({expr}))"
+                tag_params=tuple(w for aliases,joined in zip(groups,tags) for w in (*aliases,*joined))
+            # Keep this expression identical to the migration's GIN expression.
+            context_vector = "(title_tokens || to_tsvector('simple'::regconfig,coalesce(video_description,'')))"
+            cur.execute(f"""SELECT title,watch_url,thumbnail_url,duration_seconds,published_at,video_description
+                FROM {source}
+                WHERE admission_kind='primary_watch'
+                  AND observed_at >= now()-interval '30 days'
+                  AND ({title_match}{tag_clause}
+                       OR (video_description IS NOT NULL AND
+                           ({context_vector} @@ plainto_tsquery('simple',%s)
+                            OR {context_vector} @@ ({conditions}))))
+                ORDER BY {title_match} DESC,
+                    (lower(normalize(title,NFKC))=%s) DESC,
+                    (title_tokens @@ plainto_tsquery('simple',%s)) DESC,
+                    (title_tokens @@ ({conditions})) DESC,
+                    (title_tokens @@ phraseto_tsquery('simple',%s)) DESC,
+                    ts_rank_cd(title_tokens,plainto_tsquery('simple',%s)) DESC,
+                    ts_rank_cd({context_vector},plainto_tsquery('simple',%s)) DESC,
+                    published_at DESC NULLS LAST,canonical_key
+                LIMIT %s OFFSET %s""",(*alias_params,*fuzzy_params,raw_query,*tag_params,term,*alias_params,
+                    *alias_params,*fuzzy_params,raw_query,normalized,term,*alias_params,
+                    term,term,term,count+1,page*count))
+        elif alternatives or spelling:
+            # Complete concept matches precede one-edit recall, before paging.
+            # All user-derived text is bound, including the ASCII tsquery.
+            conditions = " && ".join(
+                "(" + " || ".join("plainto_tsquery('simple',%s)" for _ in group) + ")"
+                for group in groups)
+            alias_params = tuple(word for group in groups for word in group)
+            fuzzy_condition = " OR title_tokens @@ to_tsquery('simple',%s)" if spelling else ""
+            fuzzy_params = (spelling,) if spelling else ()
+            cur.execute(f"""SELECT title,watch_url,thumbnail_url,duration_seconds,published_at
+                FROM {source}
+                WHERE admission_kind='primary_watch'
+                  AND observed_at >= now()-interval '30 days'
+                  AND (title_tokens @@ ("""+conditions+")"+fuzzy_condition+"""
+                       OR title_tokens @@ plainto_tsquery('simple',%s))
                 ORDER BY (title_tokens @@ plainto_tsquery('simple',%s)) DESC,
+                    (title_tokens @@ ("""+conditions+""")) DESC,
                     (lower(normalize(title,NFKC))=%s) DESC,
                     (title_tokens @@ phraseto_tsquery('simple',%s)) DESC,
                     ts_rank_cd(title_tokens,plainto_tsquery('simple',%s)) DESC,
                     published_at DESC NULLS LAST,canonical_key
-                LIMIT %s OFFSET %s""",(term,*alternatives,term,normalized,term,term,count+1,page*count))
+                LIMIT %s OFFSET %s""",(*alias_params,*fuzzy_params,raw_query,term,*alias_params,
+                                       normalized,term,term,count+1,page*count))
         elif season is None:
             # Apply the strongest lexical intent signals across the eligible
             # corpus before LIMIT/OFFSET, not just within each returned page.
@@ -200,12 +296,13 @@ def search_index(connection,query,page,count,*,safe_only=False,suggestions=False
                 FROM {source}
                 WHERE admission_kind='primary_watch'
                   AND observed_at >= now()-interval '30 days'
-                  AND title_tokens @@ plainto_tsquery('simple',%s)
+                  AND (title_tokens @@ plainto_tsquery('simple',%s)
+                       OR title_tokens @@ plainto_tsquery('simple',%s))
                 ORDER BY (lower(normalize(title,NFKC))=%s) DESC,
                     (title_tokens @@ phraseto_tsquery('simple',%s)) DESC,
                     ts_rank_cd(title_tokens,plainto_tsquery('simple',%s)) DESC,
                     published_at DESC NULLS LAST,canonical_key
-                LIMIT %s OFFSET %s""",(term,normalized,term,term,count+1,page*count))
+                LIMIT %s OFFSET %s""",(term,raw_query,normalized,term,term,count+1,page*count))
         else:
             cur.execute(f"""SELECT title,watch_url,thumbnail_url,duration_seconds,published_at
             FROM {source}
@@ -220,10 +317,14 @@ def search_index(connection,query,page,count,*,safe_only=False,suggestions=False
             LIMIT %s OFFSET %s""",(term,season,season,number,season,number,term,count+1,page*count))
         records=cur.fetchall()
     out=[]
-    for title,url,thumb,duration,date in records[:count]:
+    for record in records[:count]:
+        title,url,thumb,duration,date=record[:5]
         item=row(title,url,thumbnail=thumb,duration=duration,
             published=date.isoformat() if date else None,provider="Mobster Index")
-        if item and specific_video_metadata(item['title'],item['url'],item['thumbnail_url']): out.append(item)
+        if item and specific_video_metadata(item['title'],item['url'],item['thumbnail_url']):
+            if len(record)==6 and isinstance(record[5],str) and record[5]:
+                item["_publisher_description"]=record[5]
+            out.append(item)
     return out,len(records)>count
 
 

@@ -9,6 +9,7 @@ import gzip
 import http.client
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -19,13 +20,14 @@ from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 from .video_index import MAX_XML, MAX_ROWS, NS, parse_sitemap, import_documents
-from .video_search import public_url
+from .video_search import public_url, watch_page, video_navigation_url
 
 AGENT = "MobsterVideoBot"
 MAX_ROBOTS = 512 * 1024
 MAX_QUEUE = 2000
 MAX_MAPS = 12
 MAX_ROWS_PER_RUN = MAX_ROWS
+MAX_WEAK_HINTS = 64
 
 
 def same_origin(url, origin):
@@ -54,6 +56,8 @@ class PublisherHTTPError(ValueError):
         self.status=status
         self.retry_after=retry_after
         self.has_redirect=bool(location) and 300<=status<400
+        # Kept only for safe permanent-redirect nomination; never logged.
+        self.location=location if self.has_redirect and isinstance(location,str) and len(location)<=2048 else None
 
 
 def diagnostic(url,stage,error=None,**fields):
@@ -98,7 +102,25 @@ class PinnedHTTPS(http.client.HTTPSConnection):
         raise error or OSError("publisher has no usable public address")
 
 
-def fetch(url, origin, max_bytes, *, watch=False, accept="application/xml,text/xml,text/plain,application/gzip"):
+def retention_header_permits(value):
+    """Recognize only explicitly nonrestrictive X-Robots-Tag directives.
+
+    Never override denial (including other-agent denial), unknown directives,
+    snippet/preview limits, expiry, or cache privacy restrictions. This keeps
+    prior fail-closed behavior except well-defined unrestricted directives.
+    """
+    if value is None or not value.strip():
+        return True
+    if len(value)>4096:
+        return False
+    unrestricted = {'all','index','follow','max-snippet:-1',
+                    'max-video-preview:-1','max-image-preview:large'}
+    directives = [re.sub(r'\s*:\s*', ':', part.strip().lower())
+                  for part in value.split(',')]
+    return bool(directives) and all(part in unrestricted for part in directives)
+
+
+def fetch(url, origin, max_bytes, *, watch=False, metadata=False, accept="application/xml,text/xml,text/plain,application/gzip"):
     if not same_origin(url,origin):
         raise ValueError("outside approved publisher")
     p=urlsplit(url)
@@ -112,11 +134,18 @@ def fetch(url, origin, max_bytes, *, watch=False, accept="application/xml,text/x
         response=connection.getresponse()
         if response.status!=200:
             raise PublisherHTTPError(response.status,response.getheader("Location"),response.getheader("Retry-After"))
-        if watch and (response.headers.get_content_type() != "text/html"
-                      or response.getheader("X-Robots-Tag")
-                      or "no-store" in response.getheader("Cache-Control","").lower()
-                      or "private" in response.getheader("Cache-Control","").lower()):
-            return b""
+        if watch or metadata:
+            cache = response.getheader("Cache-Control","").lower()
+            exclusion = None
+            if not retention_header_permits(response.getheader("X-Robots-Tag")):
+                exclusion = "robots_header"
+            elif "no-store" in cache or "private" in cache:
+                exclusion = "cache_privacy"
+            elif response.headers.get_content_type() != ("application/json" if metadata else "text/html"):
+                exclusion = "media_type"
+            if exclusion:
+                logging.info("Publisher host=%s transport_exclusion=%s",p.hostname,exclusion)
+                return b""
         if response.getheader("Content-Encoding","identity").lower()!="identity":
             raise ValueError("unsupported HTTP encoding")
         chunks=bytearray()
@@ -132,6 +161,22 @@ def fetch(url, origin, max_bytes, *, watch=False, accept="application/xml,text/x
         return bytes(chunks)
     finally:
         connection.close()
+
+
+def normalize_robot_pattern(pattern):
+    """Decode percent-encoded unreserved ASCII per RFC 9309/3986.
+
+    Keep encoded reserved bytes literal (and normalize hexadecimal case);
+    malformed escapes remain fail-closed. Actual encoded request targets
+    are still refused by this crawler's URL policy.
+    """
+    if re.search(r'%(?![0-9A-Fa-f]{2})', pattern):
+        raise ValueError("malformed robots escape")
+    def replace(match):
+        value=int(match.group()[1:],16)
+        char=chr(value)
+        return char if re.fullmatch(r'[A-Za-z0-9._~-]', char) else match.group().upper()
+    return re.sub(r'%[0-9A-Fa-f]{2}',replace,pattern)
 
 
 def robots_policy(raw):
@@ -175,14 +220,16 @@ def robots_policy(raw):
                 if kind=="disallow":
                     if len(pattern)>2048: raise ValueError("unsupported robots rule")
                     anchored=pattern.endswith("$")
-                    expr=re.escape(pattern[:-1] if anchored else pattern).replace(r"\*",".*")
+                    # Split wildcard syntax before normalization so escaped
+                    # metacharacters remain literal.
+                    path=pattern[:-1] if anchored else pattern
+                    expr=".*".join(re.escape(normalize_robot_pattern(part)) for part in path.split("*"))
                     denies.append(re.compile("^"+expr+("$" if anchored else "")))
                     if len(denies)>5000: raise ValueError("too many robots rules")
     def allowed(url):
         p=urlsplit(url)
         # Deny encoded paths conservatively rather than misinterpret robots rules.
         if "%" in p.path or "%" in p.query or any(part in {".",".."} for part in p.path.split("/")): return False
-        if any("%" in rule.pattern for rule in denies): return False
         return not any(rule.search((p.path or "/")+("?" + p.query if p.query else "")) for rule in denies)
     return allowed,maps,delay
 
@@ -199,7 +246,7 @@ def decode_xml(raw):
     return raw,ET.fromstring(decoded)
 
 
-def harvest(origin, pending=None, seen=None, *, fetcher=fetch, sleeper=time.sleep, max_maps=MAX_MAPS, on_error=None, on_diagnostic=None):
+def harvest(origin, pending=None, seen=None, *, fetcher=fetch, sleeper=time.sleep, max_maps=MAX_MAPS, on_error=None, on_diagnostic=None, on_weak_candidates=None, on_video_candidates=None):
     if not 1<=max_maps<=MAX_MAPS: raise ValueError("invalid crawl budget")
     p=urlsplit(origin)
     if not public_url(origin) or p.path not in ("","/") or p.query:
@@ -219,9 +266,16 @@ def harvest(origin, pending=None, seen=None, *, fetcher=fetch, sleeper=time.slee
     done=set(seen or [])
     if any(not isinstance(x,str) or not same_origin(x,origin) for x in done):
         raise ValueError("invalid seen origin")
-    queue=deque(dict.fromkeys(maps if pending is None else pending))
+    initial=maps if pending is None else pending
+    if on_weak_candidates is not None and pending is None and not maps:
+        # Conventional sitemap discovery only after successful robots policy.
+        initial=[origin+"/sitemap.xml"]
+    queue=deque(dict.fromkeys(initial))
     if len(queue)>MAX_QUEUE: raise ValueError("too many sitemap URLs")
     documents={}
+    weak_hints={}
+    video_hints={}
+    declared_video_urls=set()
     retry=[]
     requests=0
     while queue and requests<max_maps:
@@ -237,12 +291,21 @@ def harvest(origin, pending=None, seen=None, *, fetcher=fetch, sleeper=time.slee
             stage="sitemap_parse"
             if root.tag=="{"+NS["s"]+"}sitemapindex":
                 children=[n.text.strip() for n in root.findall("s:sitemap/s:loc",NS) if n.text]
+                if on_weak_candidates is not None:
+                    # Prioritize likely video maps without excluding others.
+                    children.sort(key=lambda u: not bool(re.search(r"video|watch",urlsplit(u).path,re.I)) if same_origin(u,origin) else True)
                 for child in children:
                     if same_origin(child,origin) and child not in done and child not in queue and child not in retry and allowed(child):
                         if len(queue)>=MAX_QUEUE: raise ValueError("sitemap frontier exceeds budget")
                         queue.append(child)
             elif root.tag=="{"+NS["s"]+"}urlset":
-                batch=parse_sitemap(raw,url)
+                nominations={}
+                def note_video(link,title):
+                    from .video_watch import target
+                    if (len(nominations)<MAX_WEAK_HINTS and same_origin(link,origin)
+                            and target(link,metadata_evidence=True) and allowed(link)):
+                        nominations[link]=title
+                batch=parse_sitemap(raw,url,on_video_hint=note_video if on_video_candidates else None)
                 batch=[d for d in batch if allowed(d[1])]
                 if on_diagnostic is not None:
                     on_diagnostic(diagnostic(url,"urlset",eligible=len(batch),xml_bytes=len(raw)))
@@ -250,6 +313,26 @@ def harvest(origin, pending=None, seen=None, *, fetcher=fetch, sleeper=time.slee
                     queue.appendleft(url)
                     break
                 documents.update((d[0],d) for d in batch)
+                if on_weak_candidates is not None or on_video_candidates is not None:
+                    for node in root.findall("s:url",NS):
+                        hint=public_url(node.findtext("s:loc",default="",namespaces=NS))
+                        if not hint or not same_origin(hint,origin):
+                            continue
+                        # An explicit video declaration belongs to the strict
+                        # metadata lane even when the same URL also appears
+                        # as a plain entry in another map in this harvest.
+                        if node.findall("v:video",NS):
+                            if hint in declared_video_urls:
+                                video_hints.pop(hint,None)
+                            elif hint in nominations and len(video_hints)<MAX_WEAK_HINTS:
+                                video_hints[hint]=nominations[hint]
+                            declared_video_urls.add(hint)
+                            weak_hints.pop(hint,None)
+                            continue
+                        if (len(weak_hints)<MAX_WEAK_HINTS and hint not in declared_video_urls
+                                and allowed(hint) and watch_page(hint)
+                                and not video_navigation_url(hint)):
+                            weak_hints.setdefault(hint,None)
             else:
                 raise ValueError("unsupported sitemap root")
         except (OSError,EOFError,ValueError,ET.ParseError,http.client.HTTPException) as exc:
@@ -271,6 +354,11 @@ def harvest(origin, pending=None, seen=None, *, fetcher=fetch, sleeper=time.slee
         if len(done)>MAX_QUEUE: raise ValueError("completed frontier exceeds budget")
     following=list(dict.fromkeys([*queue,*retry]))
     if len(following)>MAX_QUEUE: raise ValueError("retry frontier exceeds budget")
+    if on_weak_candidates is not None:
+        strong={d[1] for d in documents.values()}
+        on_weak_candidates([u for u in weak_hints if u not in strong])
+    if on_video_candidates is not None:
+        on_video_candidates(video_hints)
     return list(documents.values()),following,sorted(done),requests
 
 

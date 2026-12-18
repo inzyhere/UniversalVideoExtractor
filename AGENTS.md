@@ -65,11 +65,23 @@ See `docs/MOBSTER_HASSLE_FREE_PRODUCT_RULE.md` for the binding product direction
 
 ## Search and discovery
 
+- Mandatory: follow `docs/MOBSTER_GLOBAL_SEARCH_ROADMAP.md` in its exact development order. Before **every** search-related change, audit the roadmap, existing search architecture and release docs, canonical source, current PR, logs, tests and affected contracts. Reuse the existing crawler, frontier, index and ranking infrastructure; repair overlap before building dependent features. Record actual verification and remaining blockers. No fixed provider boundaries, manual video indexing or fabricated results. The roadmap is binding for future search work.
+
+
 - Use the supplied Endless Feed and Cold-Start Music Recommendation & Search Ranking guides as architecture references for Mobster's own feeds and in-app search. Keep query intent ahead of personalization; never change external providers' search operations or ranking contracts to implement Mobster personalization. Internal retrieval lanes are not separate user-facing feeds. See `docs/MOBSTER_ALGORITHM_GUIDE_IMPLEMENTATION.md` for implementation boundaries and verification gaps.
 
 - Treat web search as a core Mobster feature. Support internet-wide discovery across providers without a fixed provider list.
 - Maintain Mobster's own search directory and listing system. Exclude embedded Google search interfaces and avoid relying on unreliable public APIs as permanent infrastructure.
 - Preserve search quality under the ₹0 budget. Keep search failures isolated from playback, downloads, and authentication.
+
+
+- Owner correction (2026-12-16): public video metadata discovery must not require a manual publisher approval or a positive safety certificate. Keep explicit blocks, withdrawals, opt-outs, real video evidence, legal/access rules and privacy. Unknown is not certified safe. No new product restrictions without owner direction. Owner clarification: Mobster is a universal video search engine, not a category-curated video platform. Topic, genre, publisher niche and the presence of video podcasts are not standalone release failures. Focus on verified video evidence, relevance, broad coverage, and existing explicit legal/access/safety obligations; do not add arbitrary topic filters or confuse media-type validation with editorial curation. Verify independently where possible; request Termux only for genuine inaccessible-runtime/device blockers.
+
+- Owner correction (2026-12-17): actual submitted search must automatically trigger relevant discovery, publisher validation, durable crawl/index growth and progressive ranked results when existing coverage is insufficient. Publisher and topic diversity must grow autonomously; no manually indexed URLs, operator-selected publishers, or offline snapshot growth presented as a working search milestone. Background open-web discovery complements demand discovery. Reuse existing authorized Google search-result adapter as an optional discovery input when its access and zero-cost allowance are verified; validate original public video pages and do not bypass access controls or depend on discontinued/paid access. Verify actual search requests from an empty disposable index using live sources, with no seeded results. Public metadata is not a reuse license or general-audience certification.
+
+- Owner clarification (2026-12-17): no static provider list may define search coverage. Independent public URL discovery and crawl-link expansion must be query-addressable through the existing durable frontier, with publisher/topic breadth growing autonomously. External indices are optional inputs, never the serving authority. No additional manual indexing or provider-only milestones.
+
+- Owner clarification (2026-12-16): do not equate a fixed list of generic queries with real-world search quality. Evaluate natural, long-tail, ambiguous, multilingual, misspelled and unexpected queries, including independently supplied workloads. Keep exact-title smoke controls separate from intent coverage and judged relevance. Never use evaluation queries as hardcoded results or discovery seeds to inflate benchmarks.
 
 ## Playback and platform
 

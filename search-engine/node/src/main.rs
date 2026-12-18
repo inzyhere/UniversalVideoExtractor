@@ -1327,12 +1327,19 @@ fn primary_video_page(input: &str, url: &str, entries: &[(String, VideoMetadata)
         let key=html_attribute(tag,"property").or_else(||html_attribute(tag,"name")).unwrap_or("").to_ascii_lowercase();
         let value=html_attribute(tag,"content").unwrap_or("").trim().to_ascii_lowercase();
         if key=="og:type" {
-            if value=="article" || value.starts_with("article.") { return false; }
-            explicit_video |= value=="video" || value.starts_with("video.");
+            // Contradictory non-video page types cannot establish a primary video.
+            if !matches!(value.as_str(), "video" | "video.movie" | "video.episode" | "video.tv_show" | "video.other") {
+                return false;
+            }
+            explicit_video = true;
         }
     }
-    let shaped=parts.iter().any(|p|matches!(*p,"watch"|"watch-online"|"video"|"videos"|"episode"|"episodes"|"on-demand"|"shorts"|"reel"|"reels"|"player"|"details"))
-        || parts.iter().any(|p|p.starts_with("episode-") || p.starts_with("watch-"));
+    // Match item-shaped paths, not bare collections or athlete/player profiles.
+    let shaped=parts.windows(2).any(|pair|matches!(pair[0],"watch"|"watch-online"|"video"|"videos"|"episode"|"episodes"|"on-demand"|"shorts"|"reel"|"reels"|"details"))
+        || parts.iter().any(|p|p.starts_with("episode-") || p.starts_with("watch-"))
+        || (matches!(host.as_str(), "youtube.com"|"www.youtube.com"|"m.youtube.com")
+            && path=="/watch" && parsed.query_pairs().any(|(key,value)| key=="v"
+                && value.len()==11 && value.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')));
     let metadata=&entries[0].1;
     let titled=metadata.title.as_deref().is_some_and(|v|!v.trim().is_empty());
     let thumb=metadata.thumbnail_url.as_deref().is_some_and(|v|v.starts_with("https://"));
@@ -1345,42 +1352,79 @@ fn html_has_video_metadata(input: &str) -> bool {
         return true;
     }
 
-    for needle in ["<meta", "<video", "<source", "<iframe"] {
-        let mut search_from = 0usize;
-        while let Some(relative) = lower.get(search_from..).and_then(|tail| tail.find(needle)) {
-            let start = search_from + relative;
-            let boundary = lower.as_bytes().get(start + needle.len()).copied();
-            if !matches!(boundary, Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')) {
-                search_from = start + needle.len();
+    // Follow element context in one pass: a source nested in <video>
+    // is video evidence even when its URL has no extension or MIME hint.
+    // Do not interpret source tags inside scripts or comments as elements.
+    let mut position = 0usize;
+    let mut media_context = "";
+    while let Some(relative) = lower.get(position..).and_then(|tail| tail.find('<')) {
+        let start = position + relative;
+        if lower[start..].starts_with("<!--") {
+            let Some(close) = lower[start+4..].find("-->") else { break };
+            position = start + 4 + close + 3;
+            continue;
+        }
+        let Some(end) = find_html_tag_end(input, start) else { break };
+        let tag = &input[start..=end];
+        position = end + 1;
+        let tag_source = lower[start+1..end].trim_start();
+        let closing = tag_source.starts_with('/');
+        let name = tag_source.trim_start_matches('/').trim_start()
+            .split(|ch: char| ch.is_ascii_whitespace() || ch == '/')
+            .next().unwrap_or("");
+        if closing {
+            if matches!(name, "video" | "audio" | "picture") && media_context == name {
+                media_context = "";
+            }
+            continue;
+        }
+        if matches!(name, "script" | "style" | "textarea" | "title") {
+            let Some(close) = find_raw_text_close(&lower, position, name) else { break };
+            let Some(close_end) = find_html_tag_end(input, close) else { break };
+            position = close_end + 1;
+            continue;
+        }
+        if matches!(name, "video" | "audio" | "picture") {
+            media_context = name;
+        }
+        if name == "meta" {
+            let key = html_attribute(tag, "property")
+                .or_else(|| html_attribute(tag, "name"))
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let content = html_attribute(tag, "content").unwrap_or("").trim();
+            if matches!(key.as_str(), "og:video" | "og:video:url" | "og:video:secure_url" | "twitter:player:stream")
+                && Url::parse(content).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            {
+                return true;
+            }
+        } else if name == "video" || name == "source" {
+            if matches!(media_context, "audio" | "picture") {
                 continue;
             }
-            let Some(end) = find_html_tag_end(input, start) else { break };
-            let tag = &input[start..=end];
-            search_from = end + 1;
-
-            if needle == "<meta" {
-                let key = html_attribute(tag, "property")
-                    .or_else(|| html_attribute(tag, "name"))
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let content = html_attribute(tag, "content").unwrap_or("").trim();
-                if matches!(key.as_str(), "og:video" | "og:video:url" | "og:video:secure_url" | "twitter:player:stream")
-                    && Url::parse(content).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            let media_type = html_attribute(tag, "type").unwrap_or("")
+                .split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            if let Some(url) = html_attribute(tag, "src")
+                .and_then(|src| Url::parse(src).ok())
+                .filter(|url| matches!(url.scheme(), "http" | "https"))
+            {
+                let path = url.path().to_ascii_lowercase();
+                let audio_path = [".mp3", ".m4a", ".aac", ".wav", ".oga", ".flac", ".opus"]
+                    .iter().any(|ext| path.ends_with(*ext));
+                let video_path = [".mp4", ".m4v", ".webm", ".mov", ".ogv"]
+                    .iter().any(|ext| path.ends_with(*ext));
+                if !audio_path && !media_type.starts_with("audio/")
+                    && !media_type.starts_with("image/")
+                    && (media_context == "video" || media_type.starts_with("video/")
+                        || (media_type.is_empty() && video_path))
                 {
                     return true;
                 }
-            } else if needle == "<video" || needle == "<source" {
-                if html_attribute(tag, "src")
-                    .and_then(|src| Url::parse(src).ok())
-                    .is_some_and(|url| matches!(url.scheme(), "http" | "https"))
-                {
-                    return true;
-                }
-            } else if needle == "<iframe" {
-                let src = html_attribute(tag, "src").unwrap_or("").to_ascii_lowercase();
-                if src.contains("/embed/") || src.contains("video.php") || src.contains("/videos/") {
-                    return true;
-                }
+            }
+        } else if name == "iframe" {
+            let src = html_attribute(tag, "src").unwrap_or("").to_ascii_lowercase();
+            if src.contains("/embed/") || src.contains("video.php") || src.contains("/videos/") {
+                return true;
             }
         }
     }
@@ -2964,8 +3008,13 @@ async fn run_crawl_daemon(seed: &str, data_dir: &Path) -> Result<()> {
  /// No external search request and no topic list: iterate the live index itself.
 fn write_video_snapshot(output: &Path, records: &[serde_json::Value]) -> Result<()> {
     let payload = serde_json::json!({"version":1,"kind":"crawler_video_snapshot","admission":"primary-video-v1","records":records});
+    // Match the serving importer's existing ten-MiB per-file limit.
+    let encoded = serde_json::to_vec(&payload)?;
+    if encoded.len() + 1 > 10 * 1024 * 1024 {
+        return Err(anyhow!("video snapshot exceeds importer byte budget; use sharded export"));
+    }
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(output)?;
-    serde_json::to_writer(&mut file,&payload)?;
+    file.write_all(&encoded)?;
     file.write_all(b"\n")?;
     file.sync_all()?;
     Ok(())
@@ -3005,10 +3054,15 @@ fn export_video_snapshot(data_dir: &Path, output: &Path, sharded: bool) -> Resul
             if !sharded && records.len() >= MAX_EXPORT {
                 return Err(anyhow!("snapshot exceeds 5000 records; use the local Tantivy node for larger indexes"));
             }
+            // Carry only the existing publisher video description, never
+            // arbitrary page body, navigation text or a generated summary.
+            // Old index entries without this stored field remain compatible.
+            let description = text(fields.video_description);
             records.push(serde_json::json!({
                 "url":url,"fetchedUrl":source,"title":title,"thumbnail":thumbnail,
                 "duration":text(fields.duration),"publishedAt":text(fields.published_at),
-                "observedAt":fetched
+                "observedAt":fetched,
+                "description":truncate_utf8(description.trim(), 1024)
             }));
             total += 1;
             if sharded && records.len() == SHARD_ROWS {
@@ -3052,6 +3106,25 @@ fn primary_watch_admission_rejects_embedded_articles() {
     assert!(!primary_video_page(html,"https://example.org/articles/one",&entries));
     assert!(!primary_video_page(&html.replace("video.episode","article"),url,&entries));
     assert!(!primary_video_page(html,"https://en.wikipedia.org/watch/one",&entries));
+}
+
+
+#[cfg(test)]
+#[test]
+fn primary_video_admission_handles_metadata_led_urls_and_rejects_profiles() {
+    let html=r#"<meta property="og:type" content="video.other"><meta property="og:title" content="Ocean currents"><meta property="og:image" content="https://example.org/thumb.jpg"><meta property="og:video" content="https://example.org/player/1">"#;
+    let nonstandard="https://example.org/programs/ocean-current";
+    let entries=extract_html_video_metadata_for_page(html,Some(nonstandard)).into_iter()
+        .map(|m|(nonstandard.to_owned(),m)).collect::<Vec<_>>();
+    assert!(primary_video_page(html,nonstandard,&entries));
+    let no_type=html.replace(r#"<meta property="og:type" content="video.other">"#,"");
+    for url in ["https://example.org/sports/recruiting/player/id/1",
+                "https://example.org/video/", "https://example.org/videos",
+                nonstandard] {
+        assert!(!primary_video_page(&no_type,url,&entries), "{url}");
+    }
+    assert!(primary_video_page(&no_type,"https://example.org/video/1",&entries));
+    assert!(!primary_video_page(&format!("{html}<meta property=\"og:type\" content=\"profile\">"),nonstandard,&entries));
 }
 
 fn validate_bind(bind: SocketAddr) -> Result<()> {
@@ -4215,6 +4288,28 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn primary_snapshot_retains_bounded_video_description_without_page_body() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("metadata.warc.gz");
+        let data_dir = temp.path().join("data");
+        let description = "海".repeat(400);
+        let html = format!(r#"<html><head><meta property="og:type" content="video.other"><meta property="og:title" content="Ocean currents"><meta property="og:image" content="https://example.org/cover.jpg"><meta property="og:video" content="https://example.org/player/1"><meta property="og:description" content="{description}"></head><body>unrelated navigation text</body></html>"#);
+        archive::append_response(&archive_path, "https://example.org/watch/one", "HTTP/1.1 200 OK",
+            &[("Content-Type".into(), "text/html; charset=utf-8".into())], html.as_bytes()).unwrap();
+        let (index, fields) = open_or_create_index(&data_dir).unwrap();
+        assert_eq!(ingest_warc(&index, &fields, &archive_path).unwrap(), 1);
+        drop(index);
+        let output = temp.path().join("snapshot.json");
+        assert_eq!(export_video_snapshot(&data_dir, &output, false).unwrap(), 1);
+        let payload: serde_json::Value = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+        let record = &payload["records"][0];
+        assert_eq!(record["description"].as_str(), Some(truncate_utf8(&description, 1024)));
+        assert_eq!(record["title"].as_str(), Some("Ocean currents"));
+        assert!(!record.to_string().contains("unrelated navigation text"));
+    }
+
     #[test]
     fn warc_replay_indexes_html_and_is_idempotent() {
         let temp = tempfile::tempdir().unwrap();
@@ -4594,6 +4689,34 @@ mod tests {
         assert!(html_has_video_metadata(r#"<script type="application/ld+json">{"@type":"VideoObject","contentUrl":"https://cdn.example/video.mp4"}</script>"#));
         assert!(html_has_video_metadata(r#"<iframe src="https://www.youtube.com/embed/abc123"></iframe>"#));        assert!(!html_has_video_metadata(r#"<meta property="og:title" content="A normal article"><p>Text</p>"#));
         assert!(!html_has_video_metadata(r#"<video src="javascript:alert(1)"></video>"#));
+    }
+
+    #[test]
+    fn generic_audio_or_picture_source_does_not_establish_video() {
+        let prefix = r#"<meta property="og:title" content="Example episode"><meta property="og:image" content="https://example.org/cover.jpg">"#;
+        for body in [
+            r#"<audio><source src="https://example.org/episode.mp3"></audio>"#,
+            r#"<audio><source type="audio/mpeg" src="https://example.org/stream"></audio>"#,
+            r#"<picture><source type="image/webp" src="https://example.org/cover.webp"></picture>"#,
+            r#"<source src="https://example.org/unknown">"#,
+            r#"<video src="https://example.org/episode.m4a"></video>"#,
+        ] {
+            let html = format!("{prefix}{body}");
+            assert!(!html_has_video_metadata(&html), "{body}");
+            let url = "https://example.org/episodes/one";
+            let entries = extract_html_video_metadata_for_page(&html, Some(url))
+                .into_iter().map(|metadata| (url.to_owned(), metadata)).collect::<Vec<_>>();
+            assert!(!primary_video_page(&html, url, &entries), "{body}");
+        }
+        assert!(html_has_video_metadata(r#"<video><source type="video/mp4" src="https://example.org/stream"></video>"#));
+        assert!(html_has_video_metadata(r#"<video><source src="https://example.org/clip.webm?token=example"></video>"#));
+        assert!(html_has_video_metadata(r#"<video src="https://example.org/stream"></video>"#));
+        assert!(html_has_video_metadata(r#"<video><source src="https://example.org/stream"></video>"#));
+        assert!(html_has_video_metadata(r#"<VIDEO><SOURCE src="https://example.org/manifest" type="application/vnd.apple.mpegurl"></VIDEO>"#));
+        assert!(!html_has_video_metadata(r#"<video></video><audio><source src="https://example.org/stream"></audio>"#));
+        assert!(!html_has_video_metadata(r#"<audio><source src="https://example.org/clip.webm"></audio>"#));
+        assert!(!html_has_video_metadata(r#"<!-- <video src="https://example.org/stream"></video> -->"#));
+        assert!(!html_has_video_metadata(r#"<script>const markup = '<video src="https://example.org/stream">';</script>"#));
     }
 
     #[test]

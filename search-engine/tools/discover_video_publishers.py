@@ -77,10 +77,13 @@ def load_state(path, origin):
     if any(not isinstance(u,str) or candidate_host(u)!=host or is_navigation(u)
            for u in [*state["urls"],*buffer]):
         raise ValueError("invalid checkpoint candidate")
+    weak=state.get("weak_urls",[])
+    if not isinstance(weak,list) or any(not isinstance(u,str) for u in weak) or not set(weak)<=set(state["urls"]+buffer):
+        raise ValueError("invalid weak checkpoint candidates")
     return state
 
 
-def discover_one(host, directory, max_maps, *, now=None, fetch=harvest, require_ack=False):
+def discover_one(host, directory, max_maps, *, now=None, fetch=harvest, require_ack=False, weak_filter=None):
     now = int(time.time()) if now is None else now
     origin = "https://" + host
     path = directory / (host + ".json")
@@ -97,7 +100,8 @@ def discover_one(host, directory, max_maps, *, now=None, fetch=harvest, require_
         remaining=buffer[MAX_PER_HOST:]
         delay=60 if remaining else (failure_delay(state.get("failures",0))
               if state.get("failures",0) else (60 if state["pending"] else refresh_delay(state.get("yield_score",1))))
-        state.update(urls=urls,buffer=remaining,next_run=now+delay)
+        state.update(urls=urls,buffer=remaining,next_run=now+delay,
+                     weak_urls=[u for u in state.get("weak_urls",[]) if u in set(urls+remaining)])
         atomic_write(path,json.dumps(state).encode())
         return urls,{"host":host,"status":"backlog","new":len(urls),"total":len(urls),"remaining":len(remaining)}
     # At the start of a new cycle refresh candidates, not prior database rows.
@@ -105,14 +109,18 @@ def discover_one(host, directory, max_maps, *, now=None, fetch=harvest, require_
     seen = state["seen"] if pending is not None else None
     previous = state["urls"] if pending is not None else []
     errors = []
+    weak=[]
+    diagnostics=[]
     try:
         docs, following, done, requests = fetch(origin,pending,seen,max_maps=max_maps,
-                                                on_error=errors.append)
+                                                on_error=errors.append,on_diagnostic=diagnostics.append,
+                                                **({"on_weak_candidates":weak.extend} if require_ack else {}))
     except (OSError, ValueError, HTTPException) as exc:
         failures=min(10,int(state.get("failures",0))+1)
         state.update(failures=failures,next_run=now+failure_delay(failures))
         atomic_write(path,json.dumps(state).encode())
-        return state["urls"], {"host":host,"status":"unavailable","error":type(exc).__name__}
+        return state["urls"], {"host":host,"status":"unavailable","error":type(exc).__name__,
+                              "diagnostics":diagnostics[:12]}
     discovered = []
     for doc in docs:
         url = doc[1]
@@ -121,7 +129,12 @@ def discover_one(host, directory, max_maps, *, now=None, fetch=harvest, require_
             discovered.append(url)
     # Harvest can return up to 5000 validated rows. Never truncate its
     # remaining rows or sitemap frontier simply because the output batch is 300.
+    strong=set(discovered)
+    weak=[u for u in dict.fromkeys(weak) if public_url(u) and candidate_host(u)==host
+          and not is_navigation(u) and u not in strong
+          and (weak_filter is None or weak_filter(u))][:64]
     combined=list(dict.fromkeys(discovered))
+    combined.extend(weak[:MAX_BUFFER-len(combined)])
     # Preserve earlier small batches while an index is being traversed.
     if len(previous)+len(combined)<=MAX_PER_HOST:
         combined=list(dict.fromkeys(previous+combined))
@@ -135,13 +148,16 @@ def discover_one(host, directory, max_maps, *, now=None, fetch=harvest, require_
     score=(3*int(state.get("yield_score",0))+min(len(set(discovered)),300)+3)//4
     # Cooldowns override refresh priority after a publisher error.
     delay=failure_delay(failures) if errors else (refresh_delay(score) if complete else 60)
+    weak_set=(set(state.get("weak_urls",[]))|set(weak))-strong
     state={"origin":origin,"pending":None if complete else following,
            "seen":[] if complete else done,"urls":urls,"buffer":buffer,
+           "weak_urls":[u for u in urls+buffer if u in weak_set],
            "yield_score":score,"failures":failures,
            "next_run":now+(60 if buffer else delay)}
     atomic_write(path,json.dumps(state).encode())
     return urls, {"host":host,"status":"partial" if errors else "ok",
-                  "maps":requests,"new":len(set(urls)-set(previous)),"total":len(urls),"remaining":len(buffer)}
+                  "maps":requests,"new":len(set(urls)-set(previous)),"total":len(urls),"remaining":len(buffer),
+                  "weak_candidates":len(weak),"diagnostics":diagnostics[:12]}
 
 
 def approved_hosts(path, *, max_hosts=MAX_HOSTS):
@@ -154,7 +170,7 @@ def approved_hosts(path, *, max_hosts=MAX_HOSTS):
     return hosts
 
 
-def discover(hosts, directory, output, *, max_maps=2, workers=3, run=discover_one, require_ack=False):
+def discover(hosts, directory, output, *, max_maps=2, workers=3, run=discover_one, require_ack=False, weak_sink=None, weak_filter=None):
     if not 1<=max_maps<=6 or not 1<=workers<=4:
         raise ValueError("invalid discovery budget")
     directory.mkdir(parents=True,exist_ok=True)
@@ -167,7 +183,10 @@ def discover(hosts, directory, output, *, max_maps=2, workers=3, run=discover_on
         for h in hosts:
             groups.setdefault(h.removeprefix("www."),[]).append(h)
         def group(items):
-            return [run(h,directory,max_maps,**({"require_ack":True} if require_ack else {})) for h in items]
+            options={"require_ack":True} if require_ack else {}
+            if weak_filter is not None:
+                options["weak_filter"]=weak_filter
+            return [run(h,directory,max_maps,**options) for h in items]
         batches=[]
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for result in pool.map(group,groups.values()):
@@ -177,6 +196,12 @@ def discover(hosts, directory, output, *, max_maps=2, workers=3, run=discover_on
         # Round robin across publishers, independent of completion timing.
         urls=list(dict.fromkeys(batch[n] for n in range(MAX_PER_HOST)
                                 for batch in batches if n<len(batch)))[:MAX_CANDIDATES]
+        if weak_sink is not None:
+            weak=set()
+            for host in hosts:
+                state=load_state(directory/(host+".json"),"https://"+host)
+                weak.update(state.get("weak_urls",[]))
+            weak_sink.extend(u for u in urls if u in weak)
         atomic_write(output,("".join(u+"\n" for u in urls)).encode())
         print(json.dumps({"candidates":len(urls),"hosts":len(hosts),
                           "indexed":False,"database_applied":False}),flush=True)
@@ -204,6 +229,7 @@ def acknowledge(directory, accepted):
             state["urls"]=[u for u in previous if u not in urls]
             removed=len(previous)-len(state["urls"])
             if removed:
+                state["weak_urls"]=[u for u in state.get("weak_urls",[]) if u not in urls]
                 atomic_write(path,json.dumps(state).encode())
                 count+=removed
     return count

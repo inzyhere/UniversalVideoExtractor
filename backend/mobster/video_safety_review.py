@@ -84,11 +84,41 @@ def coverage(connection):
     return dict(zip(("eligible","publishers","general","restricted","blocked","unknown"),counts))
 
 
+def admission_readiness(connection):
+    """Mutually exclusive counts of blockers on fresh primary-watch metadata."""
+    with connection.cursor() as cur:
+        cur.execute("""WITH decisions AS (
+            SELECT CASE
+                WHEN g.canonical_key IS NOT NULL THEN 'visible'
+                WHEN r.classification IN ('blocked','restricted') THEN 'restricted_or_blocked'
+                WHEN s.origin IS NULL THEN 'origin_unregistered'
+                WHEN NOT s.enabled OR NOT s.watch_allowed THEN 'watch_not_permitted'
+                WHEN j.watch_url IS NULL THEN 'validation_not_queued'
+                WHEN NOT s.editorial_ratings THEN 'editorial_grant_missing'
+                ELSE 'awaiting_valid_evidence'
+            END AS reason
+            FROM mobster_video_search_document d
+            LEFT JOIN mobster_general_video_search_document g USING(canonical_key)
+            LEFT JOIN mobster_video_search_safety_review r ON r.canonical_key=d.canonical_key
+                AND r.reviewed_observed_at=d.observed_at AND r.reviewed_watch_url=d.watch_url
+                AND r.reviewed_title=d.title AND r.reviewed_thumbnail_url=d.thumbnail_url
+                AND r.expires_at>now()
+            LEFT JOIN mobster_video_crawl_source s ON s.origin='https://'||d.domain
+            LEFT JOIN mobster_video_watch_job j ON j.watch_url=d.watch_url AND j.origin=s.origin
+            WHERE d.admission_kind='primary_watch' AND d.observed_at>=now()-interval '30 days'
+        ) SELECT reason,count(*) FROM decisions GROUP BY reason""")
+        found=dict(cur.fetchall())
+    return {reason:found.get(reason,0) for reason in (
+        'visible','restricted_or_blocked','origin_unregistered','watch_not_permitted',
+        'validation_not_queued','editorial_grant_missing','awaiting_valid_evidence')}
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--reviews",type=Path)
     p.add_argument("--source")
     p.add_argument("--apply",action="store_true")
+    p.add_argument("--readiness",action="store_true",help="Include aggregate serving admission blockers")
     args=p.parse_args()
     if args.apply != bool(args.reviews and args.source):
         p.error("supply --reviews and --source only with --apply")
@@ -105,7 +135,10 @@ def main():
             if len(raw)>MAX_BYTES:
                 raise ValueError("oversized review file")
             print(json.dumps({"reviewed":apply_reviews(db,json.loads(raw),source=args.source)}))
-        print(json.dumps(coverage(db)))
+        report=coverage(db)
+        if args.readiness:
+            report["admission_readiness"]=admission_readiness(db)
+        print(json.dumps(report))
 
 if __name__=="__main__":
     main()

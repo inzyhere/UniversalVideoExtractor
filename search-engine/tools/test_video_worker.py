@@ -7,6 +7,19 @@ from video_worker import production_dsn, supervise, PRODUCTION_HOST
 
 
 class WorkerTests(unittest.TestCase):
+    def test_independent_wat_worker_without_catalogues_or_database(self):
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            def crawl(*args,**kwargs):
+                self.assertTrue(kwargs["wat"])
+                self.assertFalse(kwargs["federated"])
+                self.assertIsNone(kwargs["dsn"])
+                return {"database_applied":False,"wat_candidates":6,"wat_acknowledged":3}
+            result=supervise(root/"binary",root/"data",root/"work",root/"hosts",[],None,
+                             once=True,wat=True,federated=False,run=crawl,clock=lambda:100)
+            self.assertEqual(result["wat_acknowledged"],3)
+            self.assertFalse(result["publication"])
+
     def test_private_endpoint_guard(self):
         with TemporaryDirectory() as tmp:
             path=Path(tmp)/"dsn"

@@ -47,7 +47,7 @@ def production_dsn(path):
 
 def supervise(binary, data, work, hosts, candidates, dsn_file, *,
               interval=1800, archive_parquet=(), once=False, lightweight_cdx=None,
-              pages=150, seconds=300, backlog_delay=60,
+              pages=150, seconds=300, backlog_delay=60, wat=False, federated=True,
               run=lifecycle, sleep=time.sleep, clock=time.time):
     if (not 900 <= interval <= 86400 or len(archive_parquet)>16 or
             not 1<=pages<=1000 or not 1<=seconds<=3600 or not 60<=backlog_delay<=interval):
@@ -72,8 +72,8 @@ def supervise(binary, data, work, hosts, candidates, dsn_file, *,
                 dsn = production_dsn(dsn_file) if dsn_file is not None else None
                 result = run(binary, data, work, hosts, candidates, cycles=1,
                              interval=interval, pages=pages, seconds=seconds, max_maps=2,
-                             dsn=dsn, auto_discover=True, archive_parquet=selected, federated=True,
-                             lightweight_cdx=lightweight_cdx)
+                             dsn=dsn, auto_discover=True, archive_parquet=selected, federated=federated,
+                             lightweight_cdx=lightweight_cdx, wat=wat)
                 failures = 0
                 delay = interval
                 record = {"status":"ok", "publication":bool(result.get("database_applied")),
@@ -81,7 +81,9 @@ def supervise(binary, data, work, hosts, candidates, dsn_file, *,
                           "exported_records":result.get("exported_records"),
                           "exported_shards":result.get("exported_shards"),
                           "seed_acknowledgements":result.get("seed_acknowledgements"),
-                          "frontier":result.get("frontier")}
+                          "frontier":result.get("frontier"),
+                          "wat_candidates":result.get("wat_candidates"),
+                          "wat_acknowledged":result.get("wat_acknowledged")}
                 # Drain a productive backlog without waiting through a full
                 # discovery interval. Per-origin schedules remain authoritative.
                 frontier=record["frontier"] or {}
@@ -113,12 +115,14 @@ def main():
     p.add_argument("--binary",type=Path,required=True)
     p.add_argument("--data",type=Path,required=True)
     p.add_argument("--work",type=Path,required=True)
-    p.add_argument("--approved-hosts",type=Path,required=True)
+    p.add_argument("--approved-hosts",type=Path,help="optional initial publisher seed file")
     p.add_argument("--candidates",type=Path,action="append",default=[])
     p.add_argument("--archive-parquet",type=Path,action="append",default=[])
     mode=p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--production-dsn-file",type=Path)
     mode.add_argument("--local-only",action="store_true",help="index locally without database publication")
+    p.add_argument("--wat",action=argparse.BooleanOptionalAction,default=True,help="independent WAT discovery (enabled by default)")
+    p.add_argument("--no-federated",action="store_true",help="disable optional federated catalogue and topic discovery")
     p.add_argument("--lightweight-cdx",help="optional public CDX sampling: latest or collection ID")
     p.add_argument("--interval",type=int,default=1800)
     p.add_argument("--pages",type=int,default=150)
@@ -130,7 +134,8 @@ def main():
     result=supervise(a.binary,a.data,a.work,a.approved_hosts,a.candidates,
                      a.production_dsn_file,interval=a.interval,
                      archive_parquet=a.archive_parquet,once=a.once,lightweight_cdx=a.lightweight_cdx,
-                     pages=a.pages,seconds=a.seconds,backlog_delay=a.backlog_delay)
+                     pages=a.pages,seconds=a.seconds,backlog_delay=a.backlog_delay,
+                     wat=a.wat,federated=not a.no_federated)
     if a.once and result["status"]!="ok":
         raise SystemExit(1)
 

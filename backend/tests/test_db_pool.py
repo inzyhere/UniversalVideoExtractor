@@ -202,27 +202,33 @@ class DatabasePoolTests(unittest.TestCase):
         connect = DatabaseConnector(os.environ["MOBSTER_TEST_DB_POOL_DSN"],
                                     psycopg.connect, enabled=True, max_size=2)
         try:
-            with connect() as first:
-                pid, original = first.execute(
-                    "SELECT pg_backend_pid(), current_setting('application_name')"
-                ).fetchone()
-                first.execute("SELECT set_config('application_name', 'mobster-pool-probe', false)")
-                first.execute("CREATE TEMP TABLE mobster_pool_committed_probe(id integer)")
-            second = connect()
-            try:
-                self.assertEqual(second.execute(
-                    "SELECT pg_backend_pid(), current_setting('application_name')"
-                ).fetchone(), (pid, original))
-                self.assertIsNone(second.execute(
-                    "SELECT to_regclass('pg_temp.mobster_pool_committed_probe')"
-                ).fetchone()[0])
-                second.execute("CREATE TEMP TABLE mobster_pool_rollback_probe(id integer)")
-            finally:
-                second.close()
-            with connect() as third:
-                self.assertIsNone(third.execute(
-                    "SELECT to_regclass('pg_temp.mobster_pool_rollback_probe')"
-                ).fetchone()[0])
+            # DISCARD ALL runs asynchronously. Hold the other slot so
+            # every probe checks the very same session, even on busy hosts.
+            with connect() as reserved:
+                reserved_pid = reserved.execute("SELECT pg_backend_pid()").fetchone()[0]
+                with connect() as first:
+                    pid, original = first.execute(
+                        "SELECT pg_backend_pid(), current_setting('application_name')"
+                    ).fetchone()
+                    first.execute("SELECT set_config('application_name', 'mobster-pool-probe', false)")
+                    first.execute("CREATE TEMP TABLE mobster_pool_committed_probe(id integer)")
+                second = connect()
+                try:
+                    self.assertEqual(second.execute(
+                        "SELECT pg_backend_pid(), current_setting('application_name')"
+                    ).fetchone(), (pid, original))
+                    self.assertIsNone(second.execute(
+                        "SELECT to_regclass('pg_temp.mobster_pool_committed_probe')"
+                    ).fetchone()[0])
+                    second.execute("CREATE TEMP TABLE mobster_pool_rollback_probe(id integer)")
+                finally:
+                    second.close()
+                with connect() as third:
+                    self.assertEqual(third.execute("SELECT pg_backend_pid()").fetchone(), (pid,))
+                    self.assertIsNone(third.execute(
+                        "SELECT to_regclass('pg_temp.mobster_pool_rollback_probe')"
+                    ).fetchone()[0])
+                self.assertNotEqual(pid, reserved_pid)
         finally:
             connect.close()
 

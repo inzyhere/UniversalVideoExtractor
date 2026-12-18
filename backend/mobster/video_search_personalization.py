@@ -5,7 +5,7 @@ creator relationships from external publisher display names.
 """
 from datetime import date
 from collections import Counter
-from .video_search import tokens
+from .video_search import tokens, diversify
 from .video_query_expansion import topic_concept
 
 from .recommendation import engine
@@ -112,4 +112,4 @@ def rerank(rows, query, profile, catalogue):
     ordered.extend(row for key,row in originals.items() if key not in seen)
     # Personalization can only break ties in query relevance. The original
     # candidate set and pagination are unchanged even if the model filters.
-    return _history_tiebreak(ordered,query,trusted)
+    return diversify(_history_tiebreak(ordered,query,trusted))

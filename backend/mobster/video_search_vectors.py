@@ -56,7 +56,7 @@ def prune_batch(connection, *, limit=100):
         return max(0,cur.rowcount)
 
 
-def recall(connection,query,page,count,*,safe_only=False):
+def recall(connection,query,page,count,*,safe_only=False,public_index=False):
     if type(page) is not int or not 0<=page<=MAX_PAGE or type(count) is not int or not 1<=count<=20:
         raise ValueError("invalid vector page")
     # Approximate retrieval is inappropriate for exact episode requests.
@@ -65,7 +65,8 @@ def recall(connection,query,page,count,*,safe_only=False):
     vector=encode_title(query)
     if vector is None:
         return [],False
-    source="mobster_general_video_search_document" if safe_only else "mobster_video_search_document"
+    from .video_index import retrieval_source
+    source=retrieval_source(safe_only=safe_only,public_index=public_index)
     with connection.cursor() as cur:
         cur.execute(f"""SELECT d.title,d.watch_url,d.thumbnail_url,d.duration_seconds,d.published_at
             FROM mobster_video_search_vector_v1 v

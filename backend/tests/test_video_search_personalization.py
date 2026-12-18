@@ -19,6 +19,19 @@ class SearchPersonalizationTests(unittest.TestCase):
             result=rerank(rows,"exact",{}, {})
         self.assertEqual([r["video_id"] for r in result],["c","a","b"])
 
+    def test_personalization_preserves_publisher_diversity_and_relevance(self):
+        rows=rank("camera",[row("camera","https://example.org/watch/1",provider="Index"),
+                            row("camera","https://www.example.org/watch/2",provider="Index"),
+                            row("camera","https://other.org/watch/3",provider="Index"),
+                            row("camera tutorials","https://third.org/watch/4",provider="Index")])
+        expected=["https://example.org/watch/1","https://other.org/watch/3",
+                  "https://www.example.org/watch/2","https://third.org/watch/4"]
+        self.assertEqual([r["url"] for r in rows],expected)
+        with patch("backend.mobster.video_search_personalization.engine.rank_candidates",
+                   return_value=[{"url":"indexed-video:"+r["video_id"]}
+                                 for r in [rows[0],rows[2],rows[1],rows[3]]]):
+            self.assertEqual([r["url"] for r in rerank(rows,"camera",{}, {})],expected)
+
     def test_cursor_is_bound_to_account_and_mode(self):
         codec=VideoSearchCursor(b"x"*32)
         a=codec.scope("camera",10,["index"],owner=OWNER)

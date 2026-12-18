@@ -244,3 +244,16 @@ Demand coordination retains keyed digests with a short cooldown. Queries remain 
 Keyed adapters also require the corresponding comma-separated names (`google`, `brave`, `tavily`) in `MOBSTER_FREE_URL_DISCOVERY`. Leave empty unless current terms permit commercial discovery and URL retention and a hard zero-spend cap is in force. The hourly throttle does not guarantee free access. Prices, current quotas and provider permissions could not be confirmed from the restricted test network.
 
 Release requires a verified rehearsal upgrade through 058, genuine reviewed publisher coverage, and nonempty live searches demonstrating reuse. Do not promote based on local fixtures. The optional integration suite uses pgserver 0.1.4 with a fresh disposable data directory and never connects to DATABASE_URL.
+
+## Owner correction: separate public search from general certification
+
+The mandatory positive safety-review gate for all public search is superseded
+by the owner's 2026-12-16 direction. Use migration 091's public metadata
+view for the application, including lexical, vector, semantic, autocomplete
+and live refresh. No positive classification or source registration is
+required just to return existing public watch-page metadata. Explicit
+publisher disabling, restricted/blocked decisions, withdrawn/legacy and
+stale records remain excluded. The strict general view and safety review
+workflow remain intact and independent. Source-page-only links are not
+proof of playback, rights or general-audience suitability. Automatic
+policy-aware origin acquisition remains a separate unfinished task.

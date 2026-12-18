@@ -9,6 +9,8 @@ import re
 import sys
 import time
 import http.client
+import math
+from email.utils import parsedate_to_datetime
 from urllib.error import URLError, HTTPError
 from pathlib import Path
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
@@ -18,6 +20,27 @@ MAX_MANIFEST = 4 * 1024**2
 MAX_EXPANDED = 8 * 1024**2
 MIB = 1024**2
 CRAWL = re.compile(r"CC-MAIN-\d{4}-\d{2}")
+
+
+class DownloadDeferred(RuntimeError):
+    """Temporary transfer failure; keep the existing plan and partial file."""
+    def __init__(self, message, *, retry_after=3600):
+        super().__init__(message)
+        self.retry_after=retry_after
+
+
+def retry_after_seconds(error, *, now=None):
+    """Honor both HTTP Retry-After formats; malformed values defer conservatively."""
+    value=(error.headers or {}).get("Retry-After","").strip()
+    if not value:
+        return None
+    try:
+        if value.isascii() and value.isdigit():
+            return int(value)
+        clock=time.time() if now is None else now
+        return max(0,math.ceil(parsedate_to_datetime(value).timestamp()-clock))
+    except (ValueError,TypeError,OverflowError,OSError,AttributeError):
+        return 3600
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -46,14 +69,26 @@ def sample_paths(paths, count):
     return [paths[(2*i+1)*len(paths)//(2*count)] for i in range(count)]
 
 
-def choose_partitions(paths, count, budget, size_of):
+def choose_partitions(paths, count, budget, size_of, *, excluded=()):
     """Try spaced partitions first; inspect at most 32 object headers.
 
     Never download data here. Return exactly count files or report the
     smallest measured feasible total, rather than suggesting count=0.
     """
-    primary = sample_paths(paths, count)
-    candidates = list(dict.fromkeys(primary + sample_paths(paths, min(len(paths), max(8, count * 2)))))
+    excluded=set(excluded)
+    remaining=[path for path in paths if path not in excluded]
+    primary = sample_paths(remaining, count)
+    candidates = list(dict.fromkeys(primary + sample_paths(remaining, min(len(remaining), max(8, count * 2)))))
+    # Rotation previously excluded a file but still selected another near
+    # the same midpoint. For a single new partition, prefer a distant
+    # manifest-ID stratum, subject to the existing object-size budget.
+    # Partition IDs are a spread heuristic, not verified geography.
+    if excluded and count == 1:
+        positions={path:i for i,path in enumerate(paths)}
+        used=[positions[path] for path in excluded if path in positions]
+        if used:
+            candidates.sort(key=lambda path:(-min(abs(positions[path]-i) for i in used),
+                                             positions[path]))
     measured = []
     for path in candidates:
         size = size_of(path)
@@ -92,6 +127,8 @@ def verify_parquet(path, size):
 
 def download_partition(request, path, size, etag, destination, *, attempts=6, sleep=time.sleep):
     """Resume only the same object using conditional, validated byte ranges."""
+    if attempts<1:
+        raise ValueError("positive download attempts required")
     target=destination/Path(path).name
     partial=target.with_suffix(".partial")
     if target.exists():
@@ -142,11 +179,13 @@ def download_partition(request, path, size, etag, destination, *, attempts=6, sl
             if exc.code not in (408,429,500,502,503,504):
                 raise
             error=str(exc)
-            delay=exc.headers.get("Retry-After","")
+            delay=retry_after_seconds(exc)
+            exc.close()
             # Do not ignore longer publisher backoff requests.
-            if delay and (not delay.isdigit() or int(delay)>120):
-                raise RuntimeError("Server requested backoff; rerun later, partial preserved") from exc
-            retry_delay=int(delay) if delay else 2**attempt
+            if delay is not None and delay>120:
+                raise DownloadDeferred("Server requested backoff; partial preserved",
+                                       retry_after=delay) from exc
+            retry_delay=delay if delay is not None else 2**attempt
         except (TimeoutError,ConnectionError,URLError,http.client.HTTPException,EOFError) as exc:
             error=str(exc)
             retry_delay=2**attempt
@@ -154,7 +193,8 @@ def download_partition(request, path, size, etag, destination, *, attempts=6, sl
         print(f"Transfer interrupted ({error}); saved {saved/MIB:.1f} MiB; attempt {attempt+1}/{attempts}",file=sys.stderr,flush=True)
         if attempt+1<attempts:
             sleep(retry_delay)
-    raise RuntimeError("Download retries exhausted; rerun with the same output directory to resume")
+    raise DownloadDeferred("Download retries exhausted; partial preserved",
+                           retry_after=max(3600,retry_delay))
 
 
 def acquire(crawl, destination, count=1, max_mib=512, *, opener=None, plan_only=False, excluded=()):
@@ -196,8 +236,7 @@ def acquire(crawl, destination, count=1, max_mib=512, *, opener=None, plan_only=
     else:
         if not plan_only and destination.exists() and any(destination.iterdir()):
             raise ValueError("nonempty destination without a download plan")
-        remaining=[path for path in paths if path not in set(excluded)]
-        chosen=choose_partitions(remaining,count,max_mib*MIB,size_of)
+        chosen=choose_partitions(paths,count,max_mib*MIB,size_of,excluded=excluded)
     if plan_only:
         return {"crawl":crawl,"partitions":[{"source":BASE+p,"bytes":n}
                 for p,n in chosen],"bytes":sum(n for _,n in chosen),"plan_only":True,"indexed":False}

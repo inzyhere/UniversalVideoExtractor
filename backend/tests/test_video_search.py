@@ -5,6 +5,67 @@ from backend.mobster.video_search import row,rank,indexed_rows,episode,duration_
 from backend.mobster.search_gateway import SearchGateway
 
 class VideoSearchTests(unittest.TestCase):
+    def test_compact_hashtags_require_complete_concepts_and_boundaries(self):
+        from backend.mobster.video_query_expansion import hashtag_groups
+        def video(key,title):
+            return row(title,"https://example.org/watch/"+key,provider="Index")
+        tag=video("tag","Rust for beginners #RustTutorial #RustinHindi")
+        distractors=[video("unrelated","PHP Tutorial in Hindi"),
+                     video("substring","Rust #RustTutorialsExtra #RustinHindi"),
+                     video("prefix","Rust x#RustTutorial #RustinHindi"),
+                     video("nohash","Rust RustTutorial RustInHindi")]
+        for query in ("rust tutorial in hindi","rust ट्यूटोरियल हिंदी"):
+            with self.subTest(query=query):
+                self.assertEqual(rank(query,[tag])[0]["relevance_tier"],35)
+                keys={identity(item["url"]) for item in [tag,*distractors]}
+                self.assertEqual([r["url"] for r in rank(query,[tag,*distractors],semantic_keys=keys)],
+                                 [tag["url"]])
+        self.assertFalse(hashtag_groups(["rust","2026"]))
+        self.assertFalse(hashtag_groups(["rust"]*6+["tutorial"]))
+        self.assertFalse(rank("rust tutorial 2026",[tag]))
+        self.assertEqual(rank("php tutorial in hindi",distractors)[0]["url"],distractors[0]["url"])
+
+    def test_watch_shape_rejects_profile_and_collection_hints(self):
+        for url in (
+            "https://africa.espn.com/college-sports/basketball/recruiting/player/_/id/266015/aj-williams",
+            "https://africa.espn.com/college-sports/basketball/recruiting/player/evaluation/_/id/266055/demarcus-henry",
+            "https://child.monlib.ru/video/",
+            "https://example.org/videos",
+            "https://example.org/player/123",
+            "https://www.ilga.gov/Senate/Members/Details/3268",
+            "https://example.org/details/item",
+            "https://www.youtube.com/watch",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(watch_page(url))
+        for url in (
+            "https://www.youtube.com/watch?v=2C1u2dXP8_E",
+            "https://example.org/videos/watch/abc",
+            "https://example.org/video/one",
+            "https://example.org/episodes/2",
+            "https://example.org/watch/one",
+            "https://archive.org/details/item",
+            "https://vimeo.com/123456",
+            "https://youtu.be/abcdefghijk",
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(watch_page(url))
+
+    def test_complete_concept_or_spelling_matches_outrank_partial_literals(self):
+        for query, matched in (("music science cricket","संगीत science cricket"),
+                               ("pyhton science cricket","python science cricket")):
+            exact=row(query,"https://example.org/watch/exact",provider="Index")
+            complete=row(matched,"https://example.org/watch/complete",provider="Index")
+            partial=row("science cricket","https://example.org/watch/partial",provider="Index")
+            self.assertEqual([r["url"] for r in rank(query,[partial,complete,exact])],
+                             [exact["url"],complete["url"],partial["url"]])
+
+    def test_numbered_request_requires_complete_entity(self):
+        wrong=row("Star Trek season 1","https://example.org/watch/1",provider="Index")
+        right=row("Star Trek Discovery season 1","https://example.org/watch/2",provider="Index")
+        self.assertEqual([r["url"] for r in rank("star trek discovery season 1",[wrong,right])],
+                         [right["url"]])
+
     def test_episode_exactness_and_clips(self):
         def item(title,n,d=0): return row(title,"https://example.org/watch/"+str(n),duration=d,provider="Index")
         rows=[item("Suits - Season 6 Episode 2",1,2400),

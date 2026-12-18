@@ -1,0 +1,225 @@
+name: Mobster Stage 1 isolated search verification
+
+# Run only when this verification recipe is explicitly changed on the
+# existing development PR. No schedule, APK, deployment or storage workflow.
+on:
+  push:
+    branches:
+      - fix/web-video-discovery-coverage
+    paths:
+      - '.github/workflows/stage1-live-verification.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ contains(github.event.head_commit.message, '[native only]') && 'mobster-search-offline' || 'mobster-stage1-isolated-verification' }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.repository == 'inzyhere/UniversalVideoExtractor' && github.event.repository.private == false && !contains(github.event.head_commit.message, '[native only]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [combined]
+    env:
+      MOBSTER_SEMANTIC_SEARCH_ENABLED: 'true'
+      MOBSTER_E5_BACKEND: 'onnx'
+      MOBSTER_E5_REVISION: '47e7f554d04b0779fbadcc680936cb21826ba3ec'
+      MOBSTER_E5_MODEL_SHA256: 'f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193'
+      MOBSTER_E5_TOKENIZER_SHA256: '0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39'
+      MOBSTER_E5_MIN_SIMILARITY: '0.85'
+      PYTHONUNBUFFERED: '1'
+      PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/backend:${{ github.workspace }}/search-engine/tools
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare disposable native runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          sudo apt-get update -o Acquire::Retries=2
+          sudo apt-get install -y --no-install-recommends postgresql-16 postgresql-16-pgvector
+          pg_bin=/usr/lib/postgresql/16/bin/initdb
+          test -n "$pg_bin"
+          dirname "$pg_bin" >> "$GITHUB_PATH"
+          python -m pip install --disable-pip-version-check -r backend/requirements.txt
+      - name: Test native demand fairness, index retrieval and maintenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset DATABASE_URL MOBSTER_DATABASE_URL
+          test "$(id -u)" != 0
+          command -v initdb
+          command -v pg_ctl
+          command -v postgres
+          python -c 'from backend.tests.native_postgres import native_available; assert native_available()'
+          python -m unittest -v backend.tests.test_video_demand backend.tests.test_video_provider_admission backend.tests.test_video_open_web backend.tests.test_video_sitemap_crawler backend.tests.test_video_maintenance_trigger backend.tests.test_video_index
+      - name: Prepare checksum-pinned multilingual model on the disposable CPU runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --only-binary=:all: 'numpy>=1.26,<3' 'onnxruntime>=1.19,<2' 'tokenizers>=0.20,<1'
+          model="$(mktemp -d "$RUNNER_TEMP/e5.XXXXXX")"
+          echo "MOBSTER_E5_LOCAL_PATH=$model" >> "$GITHUB_ENV"
+          cd "$model"
+          base="https://huggingface.co/Xenova/multilingual-e5-small/resolve/$MOBSTER_E5_REVISION"
+          opts=(-fsSL --proto '=https' --proto-redir '=https' --max-time 120 --retry 2)
+          curl "${opts[@]}" --max-filesize 268435456 "$base/onnx/model_quantized.onnx" -o model.onnx
+          curl "${opts[@]}" --max-filesize 33554432 "$base/tokenizer.json" -o tokenizer.json
+          printf '%s  %s\n' "$MOBSTER_E5_MODEL_SHA256" model.onnx "$MOBSTER_E5_TOKENIZER_SHA256" tokenizer.json | sha256sum --check
+      - name: Measure cold serving and multilingual retrieval on unseeded verified videos
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset DATABASE_URL MOBSTER_DATABASE_URL
+          cases=(--query "independent animated short films" --query "how do glaciers shape valleys"
+                 --query "jazz guitar fingerstyle lesson" --query "शाहरुख खान इंटरव्यू"
+                 --query "python tutorial in hindi" --query "cricket highlights"
+                 --query "abba the winner takes it all")
+          if [[ "${{ contains(github.event.head_commit.message, '[targeted]') }}" == true ]]; then
+            # Hold the full workload fixed. Report this narrower diagnosis separately.
+            cases=(--query "python tutorial in hindi" --query "cricket highlights"
+                   --query "how do glaciers shape valleys")
+          fi
+          python -u search-engine/tools/verify_real_discovery.py --${{ matrix.mode }} --web-input freeserp --web-input firecrawl --drain-metadata-seconds 105 --semantic-evaluation \
+            "${cases[@]}" \
+            --probe-query "जैज़ गिटार सीखें" \
+            --probe-query "گلیشیئر وادیاں کیسے بناتے ہیں" \
+            --probe-query "ग्लेशियर घाटियाँ कैसे बनाते हैं" \
+            --probe-query "shah rukh khan interview" \
+            --probe-query "کرکٹ کی جھلکیاں" \
+            --probe-query "fingerstye jazz guitar lesson" \
+            --probe-query "python ट्यूटोरियल हिंदी" \
+            --probe-query "php tutorial in hindi" \
+            --probe-query "rust tutorial in hindi" \
+            --probe-query "क्रिकेट की हाइलाइट्स" \
+            --probe-query "Suits S01E06" \
+            --probe-query "antique porcelain kiln restoration"
+
+  android-compile:
+    if: github.repository == 'inzyhere/UniversalVideoExtractor' && github.event.repository.private == false && contains(github.event.head_commit.message, '[compile android]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.3'
+          cache-disabled: true
+          dependency-graph: disabled
+      - name: Compile the Android client without packaging or Firebase credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          ls "$ANDROID_HOME/platforms"
+          if [[ ! -f "$ANDROID_HOME/platforms/android-37/android.jar" &&
+                ! -f "$ANDROID_HOME/platforms/android-37.0/android.jar" ]]; then
+            manager="$(find -L "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print | sort -V | tail -1)"
+            test -x "$manager"
+            "$manager" --sdk_root="$ANDROID_HOME" --list > "$RUNNER_TEMP/sdk-list"
+            awk '$1 ~ /^platforms;android-37/ { print $1 }' "$RUNNER_TEMP/sdk-list"
+            platform="$(awk '$1 ~ /^platforms;android-37([.]0)?$/ { print $1; exit }' "$RUNNER_TEMP/sdk-list")"
+            if [[ -n "$platform" ]]; then "$manager" --sdk_root="$ANDROID_HOME" "$platform"; fi
+          fi
+          # Let the pinned Android plugin resolve its own platform revision.
+          gradle --version
+          build_python="$pythonLocation/bin/python3.11"
+          "$build_python" --version
+          gradle --no-daemon --max-workers=2 --console=plain -PMOBSTER_BUILD_PYTHON="$build_python" \
+            :app:compileDebugKotlin -x :app:processDebugGoogleServices
+
+  regressions:
+    if: github.repository == 'inzyhere/UniversalVideoExtractor' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [backend, crawler, rust]
+    env:
+      PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/backend:${{ github.workspace }}/search-engine/tools
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: matrix.suite != 'rust'
+        with:
+          python-version: '3.12'
+      - name: Run full native backend or crawler suite in disposable environment
+        if: matrix.suite != 'rust'
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset DATABASE_URL MOBSTER_DATABASE_URL MOBSTER_MIGRATION_DATABASE_URL
+          sudo apt-get update -o Acquire::Retries=2
+          sudo apt-get install -y --no-install-recommends postgresql postgresql-contrib
+          pg_bin="$(find /usr/lib/postgresql -path '*/bin/initdb' -type f | sort -V | tail -n 1)"
+          test -n "$pg_bin"
+          export PATH="$(dirname "$pg_bin"):$PATH"
+          python -m pip install --disable-pip-version-check -r backend/requirements.txt
+          if [ "${{ matrix.suite }}" = backend ]; then
+            sudo apt-get install -y --no-install-recommends ffmpeg junit4
+            python - <<'PYTHON'
+          import os, subprocess, sys, tempfile
+          from backend.tests.native_postgres import NativePostgres
+          with tempfile.TemporaryDirectory(prefix="mobster-suites-") as tmp:
+              pg = NativePostgres(tmp,locale_name='C.UTF-8')
+              try:
+                  env = dict(os.environ,MOBSTER_AUTH_TEST_DATABASE_URL=pg.get_uri(),
+                             MOBSTER_TEST_DB_POOL_DSN=pg.get_uri())
+                  subprocess.run([sys.executable,'-m','unittest','discover','-s','backend/tests','-v'],
+                                 env=env,check=True)
+                  # Exercise repeated handoff on the same session after
+                  # asynchronous reset, without opening a third connection.
+                  test='backend.tests.test_db_pool.DatabasePoolTests.test_real_pool_reuse_and_session_reset'
+                  subprocess.run([sys.executable,'-m','unittest','-v',*([test]*5)],
+                                 env=env,check=True)
+              finally:
+                  pg.cleanup()
+          PYTHON
+          else
+            python -m pip install --disable-pip-version-check 'duckdb>=1.3,<2'
+            python -m unittest discover -s search-engine/tools -v
+          fi
+      - name: Exercise the Android video ranker and submission rules on the JVM
+        if: matrix.suite == 'backend'
+        shell: bash
+        run: |
+          set -euo pipefail
+          source="$(find app/src/main/java -name IndexedVideoRanking.kt -print -quit)"
+          package="$(awk '/^package / {print $2; exit}' "$source")"
+          pkg="${package//.//}"
+          test -n "$pkg"
+          deps=/usr/share/java/junit4.jar:/usr/share/java/hamcrest-core.jar
+          test -f /usr/share/java/junit4.jar
+          kotlinc "app/src/main/java/$pkg/IndexedVideoRanking.kt" \
+            "app/src/main/java/$pkg/IndexedVideoResults.kt" \
+            "app/src/test/java/$pkg/IndexedVideoResultsTest.kt" \
+            "app/src/test/java/$pkg/IndexedVideoRankingTest.kt" \
+            -cp "$deps" -include-runtime -d "$RUNNER_TEMP/ranking.jar"
+          java -cp "$RUNNER_TEMP/ranking.jar:$deps" org.junit.runner.JUnitCore \
+            "$package.IndexedVideoRankingTest" "$package.IndexedVideoResultsTest"
+      - name: Run Rust frontier and search tests
+        if: matrix.suite == 'rust'
+        working-directory: search-engine/node
+        run: cargo test --all-targets --jobs 3

@@ -86,9 +86,37 @@ def probe(crawl,*,run_catalogue=discover_catalogue,run_cdx=sample,resolve=latest
                 "indexed":False,"database_applied":False}
 
 
+def probe_wat(*, seed_output=None, acquire=None, samples=1):
+    """Test the independent snapshot lane without any publisher fetch or DB."""
+    if acquire is None:
+        from mobster.video_open_web import snapshot_candidates
+        acquire = lambda: snapshot_candidates(samples=samples)
+    began = time.monotonic()
+    try:
+        seeds = sorted({url for url in acquire() if public_url(url)
+                        and candidate_host(url) and not document_page(url)
+                        and not is_navigation(url)})
+    except Exception as exc:
+        return {"source": "wat", "status": "error", "error_type": type(exc).__name__,
+                "candidate_count": 0, "publisher_count": 0, "seed_file_written": False,
+                "indexed": False, "database_applied": False,
+                "elapsed_seconds": round(time.monotonic()-began, 2)}
+    if seed_output is not None and seeds:
+        with Path(seed_output).open("x", encoding="utf-8") as stream:
+            stream.write("".join(url+"\n" for url in seeds))
+    return {"source": "wat", "status": "candidates_found" if seeds else "no_candidates",
+            "candidate_count": len(seeds),
+            "publisher_count": len({candidate_host(url) for url in seeds}),
+            "seed_file_written": bool(seed_output is not None and seeds),
+            "indexed": False, "database_applied": False,
+            "elapsed_seconds": round(time.monotonic()-began, 2)}
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--crawl",default="latest")
+    parser.add_argument("--wat-only",action="store_true",help="sample the latest Common Crawl WAT snapshot, without providers or DB")
+    parser.add_argument("--wat-samples",type=int,default=1,choices=range(1,9),help="number of distinct WAT files to sample (2 MiB each)")
     parser.add_argument("--cdx-cursor",type=int,default=0)
     parser.add_argument("--bootstrap-hosts",action="store_true",help="probe independently documented PeerTube hosts")
     parser.add_argument("--targeted-cdx",action="store_true",help="probe bounded watch URL prefixes instead of random ranges")
@@ -103,6 +131,16 @@ def main():
         parser.error("CDX options cannot be used with --federated-only")
     if args.seed_output is not None and args.seed_output.exists():
         parser.error("seed output already exists")
+    if args.wat_samples != 1 and not args.wat_only:
+        parser.error("--wat-samples requires --wat-only")
+    if args.wat_only:
+        if (args.crawl != "latest" or args.cdx_cursor or args.bootstrap_hosts
+                or args.targeted_cdx or args.federated_only):
+            parser.error("--wat-only cannot be combined with catalogue/CDX options")
+        report = probe_wat(seed_output=args.seed_output, samples=args.wat_samples)
+        report['requested_samples'] = args.wat_samples
+        print(json.dumps(report, indent=2))
+        raise SystemExit(0 if report["candidate_count"] else 2)
     report=probe(args.crawl,cdx_cursor=args.cdx_cursor,bootstrap=args.bootstrap_hosts,targeted=args.targeted_cdx,
                  federated_only=args.federated_only,seed_output=args.seed_output)
     print(json.dumps(report,indent=2))

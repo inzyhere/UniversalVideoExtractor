@@ -95,3 +95,26 @@ class PublisherDiscoveryTests(unittest.TestCase):
             discover_one("example.org",root,1,now=10900,fetch=lambda *a,**k:([],[],[],1))
             state=json.loads((root/"example.org.json").read_text())
             self.assertEqual(state["failures"],0)
+
+
+    def test_weak_sitemap_evidence_survives_restart_and_ack(self):
+        from functools import partial
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            weak="https://example.org/watch/weak"
+            strong="https://example.org/watch/strong"
+            rejected="https://example.org/watch/rejected"
+            def fetch(origin,pending,seen,**kw):
+                kw["on_weak_candidates"]([weak,strong,rejected])
+                return [(strong,strong,origin+"/map","example.org","Video title",origin+"/cover.jpg")],[],[],1
+            run=partial(discover_one,fetch=fetch,now=100)
+            for _ in range(2):
+                sink=[]
+                urls=discover(["example.org"],root/"state",root/"seeds.txt",run=run,
+                              require_ack=True,weak_sink=sink,weak_filter=lambda u:u!=rejected)
+                self.assertEqual(urls,[strong,weak])
+                self.assertEqual(sink,[weak])
+            self.assertEqual(acknowledge(root/"state",[weak]),1)
+            state=json.loads((root/"state"/"example.org.json").read_text())
+            self.assertEqual(state["weak_urls"],[])
+            self.assertEqual(state["urls"],[strong])

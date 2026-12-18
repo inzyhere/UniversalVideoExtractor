@@ -20,6 +20,7 @@ from mobster.media_delivery import NeonMediaDeliveryAdapter
 from mobster.security_headers import wrap_start_response
 from mobster.rate_limit import DatabaseRateLimitMiddleware
 from mobster.search_gateway import SearchGateway
+from mobster.video_maintenance_trigger import PATH as MAINTENANCE_PATH, VideoMaintenanceTrigger
 from mobster.feed_repository import PostgresFeedRepository
 
 
@@ -135,12 +136,15 @@ configure_terabox(api)
 class PrefixAndHealthMiddleware:
     """Expose the versioned API and dependency readiness endpoints."""
 
-    def __init__(self, application):
+    def __init__(self, application, maintenance=None):
         self.application = application
+        self.maintenance = maintenance
 
     def __call__(self, environ, start_response):
         start_response = wrap_start_response(start_response)
         path = environ.get("PATH_INFO", "")
+        if path == MAINTENANCE_PATH and self.maintenance is not None:
+            return self.maintenance(environ, start_response)
         if path == "/.well-known/assetlinks.json":
             try:
                 payload = assetlinks_payload(os.environ) if passkey_auth is not None else None
@@ -241,11 +245,16 @@ from mobster.video_semantic_search import configured as configured_semantic_sear
 
 from mobster.video_demand import Discovery
 
-discovery = Discovery(connect_database, CURSOR_SECRET)
-search_api = SearchGateway(api, discovery=discovery, semantic=configured_semantic_search(), authenticate_bearer=authenticate_bearer,
+semantic_search = configured_semantic_search()
+discovery = Discovery(connect_database, CURSOR_SECRET, public_index=True, semantic=semantic_search)
+search_api = SearchGateway(api, discovery=discovery, semantic=semantic_search, authenticate_bearer=authenticate_bearer,
                            profile_loader=load_search_profile, enabled=os.environ.get("MOBSTER_SEARCH_GATEWAY_ENABLED", "false").strip().lower() == "true",
                            index_connection_factory=connect_database, cursor_secret=CURSOR_SECRET,
-                           safe_only=True,
+                           public_index=True, live_wait=True,
                            vector_enabled=os.environ.get("MOBSTER_VIDEO_VECTOR_SEARCH_ENABLED","false").strip().lower()=="true",
                            rust_enabled=os.environ.get("MOBSTER_RUST_VIDEO_SEARCH_ENABLED","false").strip().lower()=="true")
-app = PrefixAndHealthMiddleware(DatabaseRateLimitMiddleware(search_api, connect_database, CURSOR_SECRET))
+maintenance = VideoMaintenanceTrigger(discovery.schedule_maintenance,
+                                      os.getenv("MOBSTER_VIDEO_MAINTENANCE_TOKEN_HEX"),
+                                      enabled=search_api.enabled)
+app = PrefixAndHealthMiddleware(DatabaseRateLimitMiddleware(search_api, connect_database, CURSOR_SECRET),
+                                maintenance=maintenance)
