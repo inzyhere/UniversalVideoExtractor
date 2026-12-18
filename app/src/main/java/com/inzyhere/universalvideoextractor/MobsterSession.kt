@@ -275,7 +275,13 @@ internal object MobsterSession {
             try {
                 return@withContext call(method, path, body, saved.getString("accessToken"), idempotencyKey, feedSession)
             } catch (failure: AccountError) {
-                if (failure.status == 401 && failure.code == "unauthorized") forget()
+                if (failure.status == 401 && failure.code == "unauthorized") {
+                    val renewed = rotateAndSave(saved, requestedOwner)
+                    // Only replay safe reads; mutations must not be replayed implicitly.
+                    if (method == "GET" || method == "HEAD") {
+                        return@withContext call(method, path, body, renewed.getString("accessToken"), idempotencyKey, feedSession)
+                    }
+                }
                 throw failure
             }
         }
@@ -289,7 +295,10 @@ internal object MobsterSession {
             result
         } catch (failure: AccountError) {
             if (failure.status == 401 && failure.code == "unauthorized") lock.withLock {
-                if (readFence.sameSession(stamp) && session?.optString("accessToken") == token) forget()
+                if (readFence.sameSession(stamp) && session?.optString("accessToken") == token) {
+                    val current = requireNotNull(session)
+                    rotateAndSave(current, current.getString("accountId"))
+                }
             }
             throw failure
         } finally {
@@ -326,8 +335,8 @@ internal object MobsterSession {
                 lock.withLock {
                     if (!readFence.sameSession(stamp) || accountId.value != requestedOwner) throw staleRead()
                     if (session?.optString("accessToken") == token) {
-                        forget()
-                        throw failure
+                        if (it == 1) throw failure
+                        rotateAndSave(requireNotNull(session), requestedOwner)
                     }
                 }
                 return@repeat
